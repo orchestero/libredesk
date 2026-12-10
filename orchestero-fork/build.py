@@ -18,7 +18,7 @@ import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.reque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.3'
+FORK_REV = 'orch.5'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -26,6 +26,9 @@ REL = f'https://github.com/abhinavxd/libredesk/releases/download/v{UPSTREAM}/lib
 REL_SHA = 'aa4a4416ac55d780b44d72c3a845a508cea79fa3c4a3b67ffbc663a30b4f4e2a'
 SRC = f'https://github.com/abhinavxd/libredesk/archive/refs/tags/v{UPSTREAM}.tar.gz'
 SRC_NAME = f'libredesk-{VERSION}-source.tar.gz'
+# public source repository (AGPL-3.0 section 13): push mirror of git.orchestero.com/orchestero/libredesk
+# (infra/forgejo/mirrors.json); branch `orchestero` = this fork directory on the upstream tag, `widget-media` = widget
+SOURCE_REPO = 'https://github.com/orchestero/libredesk'
 CACHE = os.environ.get('LIBREDESK_FORK_CACHE', '/var/cache/libredesk-fork')
 BRAND = 'Support'
 # Chat widget built from source (orchestero/libredesk branch widget-media = v2.10.0 + widget/*.patch: voice notes,
@@ -46,6 +49,14 @@ PATCHES = [
     ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'href:"https://libredesk.io/"', 'href:"https://orchestero.com/"', 1),
     ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'motion-reduce:transition-none"},"libredesk",-1)', 'motion-reduce:transition-none"},"Orchestero",-1)', 1),
     ('/frontend/dist/main/assets/UserLoginView-UTPnZAoY.js', '||"libredesk")', f'||"{BRAND}")', 1),
+    # tab title before sign-in ("Sign in - libredesk"): fall back to the public site name, then the brand
+    ('/frontend/dist/main/assets/index-CAs1mLfl.js', 'm["app.site_name"])||"libredesk"',
+     f'm["app.site_name"])||(ee().public_config||{{}})["app.site_name"]||"{BRAND}"', 1),
+    # team sign-in = Cloudflare Access (owner 2026-12-10): with password login off and exactly one OIDC provider,
+    # the sign-in page goes straight to it (not after an OIDC error, so a refused login cannot loop)
+    ('/frontend/dist/main/assets/UserLoginView-UTPnZAoY.js', 'z(async()=>{U(),F()});',
+     'z(async()=>{const x=f.currentRoute.value.query.error;U(),F();const s=w.public_config||{};'
+     '!x&&s["auth.local_login_enabled"]===!1&&V.value.length===1&&P(V.value[0])});', 1),
     # public web pages (CSAT, help center) + mails
     ('/static/public/web-templates/index.html', 'Powered by <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', '', 1),
     ('/static/public/web-templates/help/classic/layout.html', ' <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', ' <a target="_blank" rel="noreferrer" href="https://orchestero.com/">Orchestero</a>', 1),
@@ -113,6 +124,8 @@ code{{background:#f4f4f5;padding:1px 4px;border-radius:4px}}</style></head><body
 You can redistribute and/or modify it under the terms of that license. It comes with no warranty.</p>
 <p>Corresponding Source of the running version ({VERSION}): <a href="{src_url}">{SRC_NAME}</a>
 (upstream source at tag v{UPSTREAM} plus our modifications and build script).</p>
+<p>Source repository: <a href="{SOURCE_REPO}">{SOURCE_REPO.removeprefix('https://')}</a> (branch <code>orchestero</code>:
+build script and asset patches; branch <code>widget-media</code>: chat widget source).</p>
 </body></html>
 '''
 
@@ -196,7 +209,7 @@ def build(check=False):
     with open(os.path.join(work, 'Dockerfile'), 'w') as f:
         f.write(f'FROM {BASE_IMAGE}\nCOPY libredesk /libredesk/libredesk\n'
                 f'LABEL org.opencontainers.image.version="{VERSION}" '
-                f'org.opencontainers.image.source="https://support.orchestero.com/static/public/licenses.html" '
+                f'org.opencontainers.image.source="{SOURCE_REPO}" '
                 f'org.opencontainers.image.licenses="AGPL-3.0-only"\n')
     subprocess.run(['docker', 'build', '-q', '-t', IMAGE, work], check=True, stdout=subprocess.DEVNULL)
     v = subprocess.run(['docker', 'run', '--rm', '--entrypoint', './libredesk', IMAGE, '--version'],

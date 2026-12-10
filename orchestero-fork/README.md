@@ -14,3 +14,6 @@ the image `orchestero/libredesk:<version>`. It also embeds this Corresponding So
 
 Deployment (compose, config, backups, uploads guard, media worker): orchestero-platform `infra/libredesk`; this
 directory is a copy of its `fork/` folder.
+
+Public copy: https://github.com/orchestero/libredesk (read-only push mirror of git.orchestero.com/orchestero/libredesk,
+branches `orchestero` and `widget-media`), linked from `/static/public/licenses.html` since build orch.5.
