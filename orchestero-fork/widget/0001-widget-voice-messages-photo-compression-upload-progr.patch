@@ -1,0 +1,931 @@
+From fd73b3acc30200eb553028a2edc1d0673c7160ad Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Thu, 10 Dec 2026 16:52:43 +0100
+Subject: [PATCH 1/3] widget: voice messages, photo compression, upload
+ progress/retry/cancel, camera, paste/drop (Orchestero patch)
+
+---
+ Dockerfile.orchestero                         |  29 +++
+ frontend/apps/widget/src/api/index.js         |  11 +-
+ .../widget/src/components/MessageInput.vue    | 122 ++++++++-----
+ .../src/components/MessageInputActions.vue    |  62 ++++++-
+ .../widget/src/components/UploadQueue.vue     |  69 +++++++
+ .../widget/src/components/VoiceRecorder.vue   | 171 ++++++++++++++++++
+ frontend/apps/widget/src/media/prepare.js     | 152 ++++++++++++++++
+ frontend/apps/widget/src/media/useUploads.js  | 113 ++++++++++++
+ frontend/apps/widget/src/store/chat.js        |   2 +-
+ static/widget.js                              |   3 +
+ 10 files changed, 685 insertions(+), 49 deletions(-)
+ create mode 100644 Dockerfile.orchestero
+ create mode 100644 frontend/apps/widget/src/components/UploadQueue.vue
+ create mode 100644 frontend/apps/widget/src/components/VoiceRecorder.vue
+ create mode 100644 frontend/apps/widget/src/media/prepare.js
+ create mode 100644 frontend/apps/widget/src/media/useUploads.js
+
+diff --git a/Dockerfile.orchestero b/Dockerfile.orchestero
+new file mode 100644
+index 0000000..d588da4
+--- /dev/null
++++ b/Dockerfile.orchestero
+@@ -0,0 +1,29 @@
++# Libredesk v2.10.0 + Orchestero widget patch (voice messages, photo compression, upload progress/retry/cancel,
++# camera, paste and drag-drop; iframe allows microphone/camera). Same layout as the official image
++# (/libredesk/libredesk, config.toml, port 9000), so compose files only swap the image name.
++#   docker build -f Dockerfile.orchestero -t libredesk-orchestero:v2.10.0-kit1 .
++FROM node:22-bookworm AS frontend
++WORKDIR /src
++RUN corepack enable && corepack prepare pnpm@11.28.8 --activate
++COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./frontend/
++RUN cd frontend && pnpm install --frozen-lockfile
++COPY . .
++RUN cd frontend && export VITE_APP_VERSION=v2.10.0-kit1 && pnpm build:main && pnpm build:widget && pnpm build:widget-loader
++
++FROM golang:1.27-bookworm AS backend
++WORKDIR /src
++COPY go.mod go.sum ./
++RUN go mod download && go install github.com/knadh/stuffbin/...@latest
++COPY . .
++COPY --from=frontend /src/frontend/dist ./frontend/dist
++COPY --from=frontend /src/static/widget.min.js ./static/widget.min.js
++RUN CGO_ENABLED=0 go build -ldflags="-X 'main.buildString=v2.10.0-kit1 (#94f7d1f orchestero)' -X 'main.versionString=v2.10.0' -X 'github.com/abhinavxd/libredesk/internal/version.Version=v2.10.0' -s -w" -o libredesk cmd/*.go \
++ && /go/bin/stuffbin -a stuff -in libredesk -out libredesk frontend/dist i18n schema.sql static/email-templates static/public static/widget.min.js:static/widget.js
++
++FROM alpine:3.24
++RUN apk --no-cache add ca-certificates tzdata
++WORKDIR /libredesk
++COPY --from=backend /src/libredesk .
++COPY config.sample.toml config.toml
++EXPOSE 9000
++CMD ["./libredesk"]
+diff --git a/frontend/apps/widget/src/api/index.js b/frontend/apps/widget/src/api/index.js
+index 8946247..71b83e0 100644
+--- a/frontend/apps/widget/src/api/index.js
++++ b/frontend/apps/widget/src/api/index.js
+@@ -150,7 +150,10 @@ const sendChatMessage = (uuid, data) =>
+ const submitHandoffForm = (uuid, formData) =>
+   http.post(`/api/v1/widget/chat/conversations/${uuid}/handoff-form`, { form_data: formData })
+ const closeChatConversation = (uuid) => http.post(`/api/v1/widget/chat/conversations/${uuid}/close`)
+-const uploadMedia = (conversationUUID, files) => {
++// `options.onProgress(fraction)` and `options.signal` (AbortController) for the progress bar and Cancel
++// (Orchestero patch). No overall timeout for large videos on slow links; a stalled upload is cancelled by the user
++// or retried by the caller.
++const uploadMedia = (conversationUUID, files, options = {}) => {
+   const formData = new FormData()
+   formData.append('conversation_uuid', conversationUUID)
+   for (let i = 0; i < files.length; i++) {
+@@ -158,7 +161,11 @@ const uploadMedia = (conversationUUID, files) => {
+   }
+   return http.post('/api/v1/widget/media/upload', formData, {
+     headers: { 'Content-Type': 'multipart/form-data' },
+-    timeout: 120000
++    timeout: options.timeout ?? 0,
++    signal: options.signal,
++    onUploadProgress: (e) => {
++      if (options.onProgress && e.total) options.onProgress(Math.min(1, e.loaded / e.total))
++    }
+   })
+ }
+ const updateConversationLastSeen = (uuid) =>
+diff --git a/frontend/apps/widget/src/components/MessageInput.vue b/frontend/apps/widget/src/components/MessageInput.vue
+index 49492e6..242457c 100644
+--- a/frontend/apps/widget/src/components/MessageInput.vue
++++ b/frontend/apps/widget/src/components/MessageInput.vue
+@@ -8,17 +8,32 @@
+       class="px-2 pb-2"
+       @select="sendQuickReply"
+     />
++    <!-- Attachments in flight: progress, cancel, retry (Orchestero patch) -->
++    <UploadQueue :items="uploads.items" :t="tr" @cancel="uploads.cancel" @retry="uploads.retry" />
++    <p v-if="refused.length" class="px-3 pt-2 text-xs text-destructive" role="alert" data-testid="upload-refused">
++      {{ refused.join(' ') }}
++    </p>
+     <!-- Message Input -->
+-    <div class="p-2 border-t">
++    <div
++      class="p-2 border-t"
++      :class="{ 'ring-2 ring-primary ring-inset': dragging }"
++      @dragover.prevent="onDragOver"
++      @dragleave="dragging = false"
++      @drop.prevent="onDrop"
++    >
+       <!-- Unified Input Container -->
+       <div
+         class="border border-input rounded-lg bg-background transition-colors duration-150 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring"
+       >
+         <!-- Textarea Container -->
+-        <div class="p-2">
++        <div v-if="recording" class="p-2">
++          <VoiceRecorder :t="tr" @send="(f) => queueFiles([f])" @close="recording = false" />
++        </div>
++        <div v-show="!recording" class="p-2">
+           <Textarea
+             v-model="newMessage"
+             @keydown="handleKeydown"
++            @paste="onPaste"
+             @input="handleTyping"
+             :aria-label="$t('globals.terms.typeMessage')"
+             :placeholder="$t('globals.terms.typeMessage')"
+@@ -38,8 +53,10 @@
+             :emojiEnabled="config.features?.emoji || false"
+             :uploading="isUploading"
+             :canUploadFiles="!!chatStore.currentConversation?.uuid"
+-            :disabled="isSending"
++            :disabled="isSending || recording"
++            :t="tr"
+             @fileUpload="handleFileUpload"
++            @voice="recording = true"
+             @emojiSelect="handleEmojiSelect"
+           />
+ 
+@@ -73,6 +90,10 @@ import { handleHTTPError } from '@shared-ui/utils/http.js'
+ import { sendWidgetTyping } from '@widget/websocket.js'
+ import { useTypingIndicator } from '@shared-ui/composables/useTypingIndicator.js'
+ import MessageInputActions from './MessageInputActions.vue'
++import UploadQueue from './UploadQueue.vue'
++import VoiceRecorder from './VoiceRecorder.vue'
++import { useUploads } from '@widget/media/useUploads.js'
++import { useI18n } from 'vue-i18n'
+ import api, { saveSession } from '@widget/api/index.js'
+ 
+ import { useProactiveStore } from '@widget/store/proactive.js'
+@@ -233,52 +254,69 @@ const handleKeydown = (event) => {
+   }
+ }
+ 
+-// File upload handler
+-const handleFileUpload = async (files) => {
+-  if (!chatStore.currentConversation.uuid || files.length === 0) return
++// Attachments (Orchestero patch): photos are compressed in the browser, every file is size-checked with a clear
++// message, uploads show progress, retry on a flaky network, can be cancelled, and a failed one keeps a Retry button.
++const { t: i18nT, te } = useI18n()
++const tr = (key, fallback, params) => (te(key) ? i18nT(key, params || {}) : fallback)
++const recording = ref(false)
++const dragging = ref(false)
++const refused = ref([])
++const author = () => (userStore.isVisitor ? 'visitor' : 'contact')
++
++const uploads = useUploads({
++  t: tr,
++  upload: async (conversationUUID, file, onProgress, signal) => {
++    const resp = await api.uploadMedia(conversationUUID, [file], { onProgress, signal })
++    return resp.data.data
++  },
++  onStart: (item) => {
++    if (item.pendingID) return
++    item.pendingID = chatStore.addPendingMessage(item.conversationUUID, item.name, author(), userStore.userID, [item.file])
++    isUploading.value = true
++  },
++  onDone: (item, message) => {
++    if (item.pendingID && message) chatStore.replaceMessage(item.conversationUUID, item.pendingID, message)
++    if (message) chatStore.updateConversationListLastMessage(item.conversationUUID, message)
++    item.pendingID = null
++    isUploading.value = uploads.items.some((i) => i !== item && i.status === 'uploading')
++  },
++  onFail: (item) => {
++    if (item.pendingID) chatStore.removeMessage(item.conversationUUID, item.pendingID)
++    item.pendingID = null
++    isUploading.value = uploads.items.some((i) => i !== item && i.status === 'uploading')
++  }
++})
+ 
+-  isUploading.value = true
++const queueFiles = async (files) => {
++  const uuid = chatStore.currentConversation?.uuid
++  if (!uuid || !files?.length) return
++  if (!config.value.features?.file_upload) return
+   emit('error', '')
++  refused.value = await uploads.add(uuid, files)
++}
+ 
+-  // Create pending file message immediately
+-  const fileNames = Array.from(files)
+-    .map((f) => f.name)
+-    .join(', ')
+-
+-  const trimmedFileNames =
+-    fileNames.length > 40 ? fileNames.slice(0, 40).trimEnd() + '...' : fileNames
+-  const pendingMessage = `${trimmedFileNames}`
+-  const tempMessageID = chatStore.addPendingMessage(
+-    chatStore.currentConversation.uuid,
+-    pendingMessage,
+-    userStore.isVisitor ? 'visitor' : 'contact',
+-    userStore.userID,
+-    Array.from(files)
+-  )
+-
+-  try {
+-    const resp = await api.uploadMedia(chatStore.currentConversation.uuid, files)
++// File picker / camera
++const handleFileUpload = (files) => queueFiles(Array.from(files))
+ 
+-    if (tempMessageID && resp.data.data) {
+-      chatStore.replaceMessage(chatStore.currentConversation.uuid, tempMessageID, resp.data.data)
+-    }
+-    if (resp.data.data) {
+-      chatStore.updateConversationListLastMessage(
+-        chatStore.currentConversation.uuid,
+-        resp.data.data
+-      )
+-    }
+-  } catch (error) {
+-    // Remove failed upload message
+-    if (tempMessageID) {
+-      chatStore.removeMessage(chatStore.currentConversation.uuid, tempMessageID)
+-    }
+-    emit('error', handleHTTPError(error).message)
+-  } finally {
+-    isUploading.value = false
++// Paste a screenshot or a copied file into the message box.
++const onPaste = (event) => {
++  const files = Array.from(event.clipboardData?.files || [])
++  if (files.length) {
++    event.preventDefault()
++    queueFiles(files)
+   }
+ }
+ 
++// Drag and drop onto the composer.
++const onDragOver = (event) => {
++  if (Array.from(event.dataTransfer?.types || []).includes('Files')) dragging.value = true
++}
++const onDrop = (event) => {
++  dragging.value = false
++  const files = Array.from(event.dataTransfer?.files || [])
++  if (files.length) queueFiles(files)
++}
++
+ // Handle emoji selection.
+ const handleEmojiSelect = (emoji) => {
+   const textarea = getTextareaEl()
+diff --git a/frontend/apps/widget/src/components/MessageInputActions.vue b/frontend/apps/widget/src/components/MessageInputActions.vue
+index 9c82811..b6c6138 100644
+--- a/frontend/apps/widget/src/components/MessageInputActions.vue
++++ b/frontend/apps/widget/src/components/MessageInputActions.vue
+@@ -4,16 +4,29 @@
+       type="file"
+       class="hidden"
+       ref="fileInput"
++      multiple
++      data-testid="file-input"
+       @change="handleFileUpload"
+       :accept="fileUploadEnabled ? '*/*' : ''"
+       :disabled="!fileUploadEnabled"
+     />
++    <!-- Camera on phones and tablets: photo or video straight from the camera (Orchestero patch). -->
++    <input
++      type="file"
++      class="hidden"
++      ref="cameraInput"
++      accept="image/*,video/*"
++      capture="environment"
++      data-testid="camera-input"
++      @change="handleFileUpload"
++      :disabled="!fileUploadEnabled"
++    />
+ 
+     <Button
+       type="button"
+       v-if="fileUploadEnabled && canUploadFiles"
+       @click="triggerFileUpload"
+-      :disabled="uploading || disabled"
++      :disabled="disabled"
+       :aria-label="$t('globals.messages.attachFile')"
+       variant="ghost"
+       size="sm"
+@@ -22,6 +35,33 @@
+       <Paperclip class="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+     </Button>
+ 
++    <Button
++      type="button"
++      v-if="fileUploadEnabled && canUploadFiles && touch"
++      @click="triggerCamera"
++      :disabled="disabled"
++      :aria-label="t('media.camera', 'Take a photo or video')"
++      variant="ghost"
++      size="sm"
++      class="h-8 w-8 p-0 hover:bg-muted/50 border-0"
++    >
++      <Camera class="h-4 w-4 text-muted-foreground" aria-hidden="true" />
++    </Button>
++
++    <Button
++      type="button"
++      v-if="fileUploadEnabled && canUploadFiles && canRecord"
++      @click="$emit('voice')"
++      :disabled="disabled"
++      :aria-label="t('media.voice.record', 'Record a voice message')"
++      data-testid="voice-button"
++      variant="ghost"
++      size="sm"
++      class="h-8 w-8 p-0 hover:bg-muted/50 border-0"
++    >
++      <Mic class="h-4 w-4 text-muted-foreground" aria-hidden="true" />
++    </Button>
++
+     <div class="relative">
+       <Button
+         type="button"
+@@ -64,7 +104,7 @@
+ import { ref, defineAsyncComponent } from 'vue'
+ import { onClickOutside } from '@vueuse/core'
+ import { Button } from '@shared-ui/components/ui/button'
+-import { Smile, Paperclip } from 'lucide-vue-next'
++import { Smile, Paperclip, Camera, Mic } from 'lucide-vue-next'
+ 
+ const EmojiPicker = defineAsyncComponent(async () => {
+   const [mod] = await Promise.all([import('vue3-emoji-picker'), import('vue3-emoji-picker/css')])
+@@ -91,10 +131,24 @@ const props = defineProps({
+   disabled: {
+     type: Boolean,
+     default: false
++  },
++  t: {
++    type: Function,
++    default: (_key, fallback) => fallback
+   }
+ })
+ 
+-const emit = defineEmits(['fileUpload', 'emojiSelect'])
++const emit = defineEmits(['fileUpload', 'emojiSelect', 'voice'])
++const t = (...a) => props.t(...a)
++const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
++const canRecord = typeof window !== 'undefined' && !!window.MediaRecorder && !!navigator.mediaDevices?.getUserMedia
++const cameraInput = ref(null)
++const triggerCamera = () => {
++  if (cameraInput.value && props.fileUploadEnabled) {
++    cameraInput.value.value = ''
++    cameraInput.value.click()
++  }
++}
+ 
+ const fileInput = ref(null)
+ const isEmojiPickerVisible = ref(false)
+@@ -111,7 +165,7 @@ onClickOutside(
+ )
+ 
+ const triggerFileUpload = () => {
+-  if (fileInput.value && props.fileUploadEnabled && !props.uploading) {
++  if (fileInput.value && props.fileUploadEnabled) {
+     fileInput.value.value = ''
+     fileInput.value.click()
+   }
+diff --git a/frontend/apps/widget/src/components/UploadQueue.vue b/frontend/apps/widget/src/components/UploadQueue.vue
+new file mode 100644
+index 0000000..4940f4a
+--- /dev/null
++++ b/frontend/apps/widget/src/components/UploadQueue.vue
+@@ -0,0 +1,69 @@
++<template>
++  <ul v-if="items.length" class="flex flex-col gap-1 px-2 pt-2" data-testid="upload-queue" aria-live="polite">
++    <li
++      v-for="item in items"
++      :key="item.id"
++      class="flex flex-col gap-1 rounded-md border px-2 py-1.5 text-xs"
++      :data-status="item.status"
++    >
++      <div class="flex items-center gap-2 min-w-0">
++        <component :is="icon(item.kind)" class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
++        <span class="truncate flex-1">{{ item.name }}</span>
++        <span class="text-muted-foreground tabular-nums shrink-0">{{ label(item) }}</span>
++        <Button
++          v-if="item.status === 'failed'"
++          type="button"
++          size="sm"
++          variant="outline"
++          class="h-6 px-2 text-xs"
++          @click="$emit('retry', item)"
++          data-testid="upload-retry"
++        >
++          {{ t('media.retry', 'Retry') }}
++        </Button>
++        <Button
++          type="button"
++          size="sm"
++          variant="ghost"
++          class="h-6 w-6 p-0"
++          @click="$emit('cancel', item)"
++          :aria-label="t('media.cancel', 'Cancel')"
++          data-testid="upload-cancel"
++        >
++          <X class="h-3.5 w-3.5" aria-hidden="true" />
++        </Button>
++      </div>
++      <div
++        v-if="item.status === 'uploading' || item.status === 'retrying' || item.status === 'preparing'"
++        class="h-1 w-full rounded bg-muted overflow-hidden"
++        role="progressbar"
++        :aria-valuenow="Math.round(item.progress * 100)"
++        aria-valuemin="0"
++        aria-valuemax="100"
++      >
++        <div class="h-full bg-primary transition-[width] duration-150" :style="{ width: `${Math.round(item.progress * 100)}%` }" />
++      </div>
++      <p v-if="item.error" class="text-destructive" role="alert">{{ item.error }}</p>
++    </li>
++  </ul>
++</template>
++
++<script setup>
++import { Image, Film, Mic, File as FileIcon, X } from 'lucide-vue-next'
++import { Button } from '@shared-ui/components/ui/button'
++import { formatBytes } from '@widget/media/prepare.js'
++
++// Progress, cancel and retry of chat attachments (Orchestero patch).
++const props = defineProps({ items: { type: Array, required: true }, t: { type: Function, required: true } })
++defineEmits(['cancel', 'retry'])
++const t = props.t
++const icon = (kind) => ({ image: Image, video: Film, audio: Mic })[kind] || FileIcon
++const label = (item) =>
++  item.status === 'preparing'
++    ? t('media.preparing', 'Preparing…')
++    : item.status === 'retrying'
++      ? t('media.retrying', 'Connection lost, retrying…')
++      : item.status === 'failed'
++        ? formatBytes(item.size)
++        : `${Math.round(item.progress * 100)}% · ${formatBytes(item.size)}`
++</script>
+diff --git a/frontend/apps/widget/src/components/VoiceRecorder.vue b/frontend/apps/widget/src/components/VoiceRecorder.vue
+new file mode 100644
+index 0000000..3d82382
+--- /dev/null
++++ b/frontend/apps/widget/src/components/VoiceRecorder.vue
+@@ -0,0 +1,171 @@
++<template>
++  <div class="flex items-center gap-2 w-full" data-testid="voice-recorder">
++    <template v-if="state === 'recording'">
++      <span class="h-2 w-2 rounded-full bg-red-500 animate-pulse shrink-0" aria-hidden="true" />
++      <canvas ref="wave" class="h-8 flex-1 min-w-0" width="240" height="32" aria-hidden="true" />
++      <span class="text-xs tabular-nums text-muted-foreground shrink-0" data-testid="voice-time">{{ clock(elapsed) }} / {{ clock(maxSeconds) }}</span>
++      <Button type="button" size="sm" variant="ghost" class="h-8 px-2" @click="discard" :aria-label="t('media.voice.discard', 'Discard recording')">
++        <Trash2 class="h-4 w-4" aria-hidden="true" />
++      </Button>
++      <Button type="button" size="sm" class="h-8 px-3" @click="stop" data-testid="voice-stop">
++        {{ t('media.voice.stop', 'Stop') }}
++      </Button>
++    </template>
++    <template v-else-if="state === 'preview'">
++      <audio :src="previewURL" controls class="h-8 flex-1 min-w-0" data-testid="voice-preview" />
++      <span class="text-xs tabular-nums text-muted-foreground shrink-0">{{ clock(elapsed) }}</span>
++      <Button type="button" size="sm" variant="ghost" class="h-8 px-2" @click="discard" :aria-label="t('media.voice.discard', 'Discard recording')">
++        <Trash2 class="h-4 w-4" aria-hidden="true" />
++      </Button>
++      <Button type="button" size="sm" class="h-8 px-3" @click="send" data-testid="voice-send">
++        {{ t('media.voice.send', 'Send') }}
++      </Button>
++    </template>
++    <p v-if="error" class="text-xs text-destructive" role="alert">{{ error }}</p>
++  </div>
++</template>
++
++<script setup>
++import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
++import { Trash2 } from 'lucide-vue-next'
++import { Button } from '@shared-ui/components/ui/button'
++import { LIMITS } from '@widget/media/prepare.js'
++
++// Voice message (Orchestero patch): records with the browser's MediaRecorder (Opus in WebM where supported, AAC in
++// MP4 on Safari), shows a live waveform, stops by itself at 5 minutes, then lets the user listen before sending.
++const props = defineProps({ t: { type: Function, required: true } })
++const emit = defineEmits(['send', 'close'])
++const t = props.t
++const maxSeconds = LIMITS.voiceMaxSeconds
++
++const state = ref('starting')
++const error = ref('')
++const elapsed = ref(0)
++const wave = ref(null)
++const previewURL = ref('')
++let recorder = null
++let stream = null
++let chunks = []
++let timer = null
++let frame = 0
++let audioCtx = null
++let blob = null
++let mime = ''
++
++const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
++
++const pickMime = () =>
++  ['audio/webm;codecs=opus', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/webm'].find(
++    (m) => window.MediaRecorder?.isTypeSupported?.(m)
++  ) || ''
++
++function draw(analyser) {
++  const canvas = wave.value
++  if (!canvas) return
++  const ctx = canvas.getContext('2d')
++  const data = new Uint8Array(analyser.fftSize)
++  const color = getComputedStyle(canvas).color || '#888'
++  const loop = () => {
++    analyser.getByteTimeDomainData(data)
++    ctx.clearRect(0, 0, canvas.width, canvas.height)
++    ctx.fillStyle = color
++    const bars = 48
++    const step = Math.floor(data.length / bars)
++    for (let i = 0; i < bars; i++) {
++      let peak = 0
++      for (let j = 0; j < step; j++) peak = Math.max(peak, Math.abs(data[i * step + j] - 128))
++      const h = Math.max(2, (peak / 128) * canvas.height)
++      ctx.fillRect(i * (canvas.width / bars), (canvas.height - h) / 2, canvas.width / bars - 2, h)
++    }
++    frame = requestAnimationFrame(loop)
++  }
++  loop()
++}
++
++function cleanup() {
++  clearInterval(timer)
++  cancelAnimationFrame(frame)
++  stream?.getTracks().forEach((tr) => tr.stop())
++  stream = null
++  audioCtx?.close?.()
++  audioCtx = null
++}
++
++async function start() {
++  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) {
++    error.value = t('media.voice.unsupported', 'Voice messages are not supported in this browser.')
++    state.value = 'error'
++    return
++  }
++  try {
++    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
++  } catch (e) {
++    error.value =
++      e?.name === 'NotAllowedError'
++        ? t('media.voice.denied', 'Microphone access was blocked. Allow it in the browser to record.')
++        : t('media.voice.noMic', 'No microphone found.')
++    state.value = 'error'
++    return
++  }
++  mime = pickMime()
++  recorder = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 48000 } : undefined)
++  chunks = []
++  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data)
++  recorder.onstop = () => {
++    blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' })
++    previewURL.value = URL.createObjectURL(blob)
++    cleanup()
++    state.value = 'preview'
++  }
++  recorder.start(1000)
++  state.value = 'recording'
++  const began = Date.now()
++  timer = setInterval(() => {
++    elapsed.value = (Date.now() - began) / 1000
++    if (elapsed.value >= maxSeconds) stop()
++  }, 200)
++  await nextTick()
++  try {
++    audioCtx = new (window.AudioContext || window.webkitAudioContext)()
++    const analyser = audioCtx.createAnalyser()
++    analyser.fftSize = 1024
++    audioCtx.createMediaStreamSource(stream).connect(analyser)
++    draw(analyser)
++  } catch {
++    /* the waveform is a nicety; recording works without it */
++  }
++}
++
++function stop() {
++  if (recorder && recorder.state !== 'inactive') recorder.stop()
++}
++
++function discard() {
++  if (recorder && recorder.state !== 'inactive') {
++    recorder.onstop = null
++    recorder.stop()
++  }
++  cleanup()
++  if (previewURL.value) URL.revokeObjectURL(previewURL.value)
++  emit('close')
++}
++
++function send() {
++  if (!blob) return
++  const type = blob.type.split(';')[0] || 'audio/webm'
++  const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm'
++  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
++  emit('send', new File([blob], `voice-${stamp}.${ext}`, { type }))
++  if (previewURL.value) URL.revokeObjectURL(previewURL.value)
++  emit('close')
++}
++
++onMounted(start)
++onBeforeUnmount(() => {
++  if (recorder && recorder.state !== 'inactive') {
++    recorder.onstop = null
++    recorder.stop()
++  }
++  cleanup()
++})
++</script>
+diff --git a/frontend/apps/widget/src/media/prepare.js b/frontend/apps/widget/src/media/prepare.js
+new file mode 100644
+index 0000000..e46a69f
+--- /dev/null
++++ b/frontend/apps/widget/src/media/prepare.js
+@@ -0,0 +1,152 @@
++// Client-side media handling for chat uploads (Orchestero patch): shrink photos before upload, check sizes, and
++// give each file a clear reason when it cannot be sent. Video and audio are sent as recorded or picked; the
++// server transcodes them (libredesk-media), because an in-browser re-encode is slow and battery-heavy.
++
++export const LIMITS = {
++  imageLongEdge: 2048,
++  imageQuality: 0.8,
++  imageMaxBytes: 25 * 1024 * 1024,
++  videoMaxBytes: 100 * 1024 * 1024,
++  audioMaxBytes: 25 * 1024 * 1024,
++  fileMaxBytes: 25 * 1024 * 1024,
++  voiceMaxSeconds: 300
++}
++
++const RECOMPRESS = /^image\/(jpeg|jpg|png|webp|heic|heif|avif|bmp)$/i
++const HEIC = /\.(heic|heif)$/i
++
++export const kindOf = (file) => {
++  const type = file.type || ''
++  if (type.startsWith('image/') || HEIC.test(file.name)) return 'image'
++  if (type.startsWith('video/')) return 'video'
++  if (type.startsWith('audio/')) return 'audio'
++  return 'file'
++}
++
++export const formatBytes = (n) =>
++  n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
++
++/** The size limit for a file, by kind. */
++export const limitFor = (file) =>
++  ({ image: LIMITS.imageMaxBytes, video: LIMITS.videoMaxBytes, audio: LIMITS.audioMaxBytes })[kindOf(file)] ??
++  LIMITS.fileMaxBytes
++
++let webpEncode = null
++async function canEncodeWebp() {
++  if (webpEncode !== null) return webpEncode
++  try {
++    const c = document.createElement('canvas')
++    c.width = c.height = 1
++    const blob = await new Promise((r) => c.toBlob(r, 'image/webp', 0.8))
++    webpEncode = !!blob && blob.type === 'image/webp'
++  } catch {
++    webpEncode = false
++  }
++  return webpEncode
++}
++
++async function decode(file) {
++  // `from-image` applies the EXIF orientation, so the photo stays upright once the metadata is gone.
++  if (typeof createImageBitmap === 'function') {
++    try {
++      return await createImageBitmap(file, { imageOrientation: 'from-image' })
++    } catch {
++      /* fall back to <img> (older Safari, HEIC in Safari) */
++    }
++  }
++  const url = URL.createObjectURL(file)
++  try {
++    const img = new Image()
++    img.decoding = 'async'
++    img.src = url
++    await img.decode()
++    return img
++  } finally {
++    setTimeout(() => URL.revokeObjectURL(url), 1000)
++  }
++}
++
++function hasAlpha(ctx, w, h) {
++  // Sample a grid: enough to tell a transparent logo from a photo without reading every pixel.
++  const step = Math.max(1, Math.floor(Math.min(w, h) / 32))
++  const data = ctx.getImageData(0, 0, w, h).data
++  for (let y = 0; y < h; y += step) {
++    for (let x = 0; x < w; x += step) if (data[(y * w + x) * 4 + 3] < 250) return true
++  }
++  return false
++}
++
++/**
++ * A smaller copy of a photo: long edge <= 2048 px, JPEG (or WebP when the image has transparency and the browser
++ * can encode it) at quality 0.8, re-drawn so EXIF and GPS metadata are gone; HEIC becomes JPEG. Returns the original
++ * when it cannot be decoded here (HEIC outside Safari) or when the copy is not smaller.
++ */
++export async function compressImage(file) {
++  const type = (file.type || '').toLowerCase()
++  if (!(RECOMPRESS.test(type) || HEIC.test(file.name))) return file // GIF (animation), SVG: as they are
++  let source
++  try {
++    source = await decode(file)
++  } catch {
++    return file
++  }
++  const w0 = source.width || source.naturalWidth
++  const h0 = source.height || source.naturalHeight
++  if (!w0 || !h0) return file
++  const scale = Math.min(1, LIMITS.imageLongEdge / Math.max(w0, h0))
++  const w = Math.max(1, Math.round(w0 * scale))
++  const h = Math.max(1, Math.round(h0 * scale))
++  const canvas = document.createElement('canvas')
++  canvas.width = w
++  canvas.height = h
++  const ctx = canvas.getContext('2d', { willReadFrequently: true })
++  ctx.drawImage(source, 0, 0, w, h)
++  source.close?.()
++  const alpha = (type === 'image/png' || type === 'image/webp') && hasAlpha(ctx, w, h)
++  let out = 'image/jpeg'
++  if (alpha) {
++    if (!(await canEncodeWebp())) return scale < 1 ? await asPng(canvas, file) : file
++    out = 'image/webp'
++  }
++  const blob = await new Promise((r) => canvas.toBlob(r, out, LIMITS.imageQuality))
++  if (!blob) return file
++  const converted = HEIC.test(file.name) || /heic|heif/.test(type)
++  if (blob.size >= file.size && !converted) return file
++  const ext = out === 'image/webp' ? 'webp' : 'jpg'
++  const name = (file.name || 'photo').replace(/\.[^.]+$/, '') + '.' + ext
++  return new File([blob], name, { type: out, lastModified: Date.now() })
++}
++
++async function asPng(canvas, file) {
++  const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'))
++  if (!blob || blob.size >= file.size) return file
++  return new File([blob], (file.name || 'image').replace(/\.[^.]+$/, '') + '.png', { type: 'image/png' })
++}
++
++/**
++ * Ready to upload: `{ file }` (compressed when it is a photo) or `{ error }` with the reason for the user.
++ * `t(key, fallback, params)` translates.
++ */
++export async function prepareFile(file, t) {
++  let out = file
++  if (kindOf(file) === 'image') {
++    try {
++      out = await compressImage(file)
++    } catch {
++      out = file
++    }
++  }
++  const limit = limitFor(out)
++  if (out.size > limit) {
++    const kind = kindOf(out)
++    return {
++      error: t(
++        `media.tooLarge.${kind}`,
++        `"${file.name}" is ${formatBytes(out.size)}. ${kind === 'video' ? 'Videos' : 'Files'} up to ${formatBytes(limit)} can be sent.`,
++        { name: file.name, size: formatBytes(out.size), limit: formatBytes(limit) }
++      )
++    }
++  }
++  if (out.size === 0) return { error: t('media.empty', `"${file.name}" is empty.`, { name: file.name }) }
++  return { file: out }
++}
+diff --git a/frontend/apps/widget/src/media/useUploads.js b/frontend/apps/widget/src/media/useUploads.js
+new file mode 100644
+index 0000000..8840990
+--- /dev/null
++++ b/frontend/apps/widget/src/media/useUploads.js
+@@ -0,0 +1,113 @@
++// Upload queue for chat attachments (Orchestero patch): compress, check size, upload with progress, retry on a
++// flaky network (3 tries, 1 s / 3 s / 9 s), cancel, and keep a failed file with a Retry button instead of losing it.
++// A retry sends the whole file again: the desk's upload endpoint has no resumable protocol.
++import { reactive } from 'vue'
++import { prepareFile, kindOf } from './prepare.js'
++
++const RETRY_DELAYS = [1000, 3000, 9000]
++let seq = 0
++
++const transient = (error) => {
++  if (error?.code === 'ERR_CANCELED') return false
++  const status = error?.response?.status
++  return !status || status >= 500 || status === 429 || status === 408
++}
++
++/**
++ * `upload(conversationUUID, file, onProgress, signal)` sends one file and resolves the desk's message;
++ * `t(key, fallback, params)` translates; hooks `onStart(item)`, `onDone(item, message)`, `onFail(item)`.
++ */
++export function useUploads({ upload, t, onStart, onDone, onFail }) {
++  const items = reactive([])
++
++  const remove = (item) => {
++    const i = items.indexOf(item)
++    if (i >= 0) items.splice(i, 1)
++  }
++
++  async function send(item) {
++    item.status = 'uploading'
++    item.error = ''
++    item.progress = 0
++    item.controller = new AbortController()
++    onStart?.(item)
++    for (let attempt = 0; ; attempt++) {
++      try {
++        const message = await upload(
++          item.conversationUUID,
++          item.file,
++          (p) => (item.progress = p),
++          item.controller.signal
++        )
++        item.status = 'done'
++        item.progress = 1
++        onDone?.(item, message)
++        remove(item)
++        return
++      } catch (error) {
++        if (error?.code === 'ERR_CANCELED' || item.controller.signal.aborted) {
++          onFail?.(item)
++          remove(item)
++          return
++        }
++        if (transient(error) && attempt < RETRY_DELAYS.length) {
++          item.status = 'retrying'
++          await new Promise((r) => setTimeout(r, RETRY_DELAYS[attempt]))
++          if (item.controller.signal.aborted) {
++            onFail?.(item)
++            remove(item)
++            return
++          }
++          item.status = 'uploading'
++          item.progress = 0
++          continue
++        }
++        item.status = 'failed'
++        item.error =
++          error?.response?.data?.message ||
++          t('media.uploadFailed', 'Could not send this file. Check your connection and try again.')
++        onFail?.(item)
++        return
++      }
++    }
++  }
++
++  /** Adds files to the queue; returns the errors of files that were refused before upload. */
++  async function add(conversationUUID, files) {
++    const refused = []
++    for (const original of Array.from(files)) {
++      const item = reactive({
++        id: `up-${++seq}`,
++        name: original.name || 'file',
++        kind: kindOf(original),
++        size: original.size,
++        status: 'preparing',
++        progress: 0,
++        error: '',
++        file: null,
++        conversationUUID,
++        controller: null,
++        pendingID: null
++      })
++      items.push(item)
++      const ready = await prepareFile(original, t)
++      if (ready.error) {
++        remove(item)
++        refused.push(ready.error)
++        continue
++      }
++      item.file = ready.file
++      item.size = ready.file.size
++      void send(item)
++    }
++    return refused
++  }
++
++  const cancel = (item) => {
++    if (item.controller) item.controller.abort()
++    if (item.status === 'failed' || item.status === 'preparing') remove(item)
++  }
++  const retry = (item) => void send(item)
++
++  return { items, add, cancel, retry }
++}
+diff --git a/frontend/apps/widget/src/store/chat.js b/frontend/apps/widget/src/store/chat.js
+index 897f59a..22ad0fb 100644
+--- a/frontend/apps/widget/src/store/chat.js
++++ b/frontend/apps/widget/src/store/chat.js
+@@ -95,7 +95,7 @@ export const useChatStore = defineStore('chat', () => {
+         active_at: null
+       },
+       attachments: [],
+-      uuid: `pending-${Date.now()}`,
++      uuid: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+       status: files.length > 0 ? 'uploading' : 'sending',
+       created_at: new Date().toISOString()
+     }
+diff --git a/static/widget.js b/static/widget.js
+index b951264..cada280 100644
+--- a/static/widget.js
++++ b/static/widget.js
+@@ -336,6 +336,9 @@
+                 (this.language ? `&lang=${encodeURIComponent(this.language)}` : '');
+             this.iframeLanguage = this.language;
+             this.iframe.title = 'libredesk';
++            // Voice messages and camera capture inside the chat (Orchestero patch): a cross-origin frame needs the
++            // page's permission to ask for the microphone and camera.
++            this.iframe.setAttribute('allow', 'microphone; camera; clipboard-write; autoplay');
+             this.iframe.style.cssText = `
+                 position: fixed;
+                 border: none;
+-- 
+2.43.0
+

@@ -5,7 +5,9 @@ upstream LICENSE has no section-7 additional terms.
 
 What we change: only embedded assets, so end users never see the upstream brand (widget loader iframe title and
 launcher label, widget/admin titles and manifests, "Powered by" component, public web and e-mail templates, launcher
-and favicon images). The Go code is the upstream v2.10.0 release unchanged. `build.py` takes the upstream release
+and favicon images) and the chat widget, which is built from branch `widget-media` of this repo (patches in
+`widget/*.patch`: voice notes, photo compression, upload progress/retry/cancel, mic permission, no vendor name in the
+frame; built output `widget/widget-dist-*.tar.gz`). The Go code is the upstream v2.10.0 release unchanged. `build.py` takes the upstream release
 binary (sha256 pinned), applies `PATCHES` (each must match exactly) and the images, re-stuffs the assets and builds
 the image `orchestero/libredesk:<version>`. It also embeds this Corresponding Source as
 `/static/public/source/libredesk-<version>-source.tar.gz`, linked from `/static/public/licenses.html`.

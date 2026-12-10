@@ -1,0 +1,48 @@
+From 721f2ff9da6179911a7434393cf7536336f66b1c Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Thu, 10 Dec 2026 17:19:52 +0100
+Subject: [PATCH 3/3] white-label: manifest name, powered-by link (same as the
+ server build's asset patches)
+
+---
+ frontend/public/manifest.webmanifest        | 4 ++--
+ frontend/shared-ui/components/PoweredBy.vue | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/frontend/public/manifest.webmanifest b/frontend/public/manifest.webmanifest
+index dbcab3d..5518e50 100644
+--- a/frontend/public/manifest.webmanifest
++++ b/frontend/public/manifest.webmanifest
+@@ -1,6 +1,6 @@
+ {
+-  "name": "libredesk",
+-  "short_name": "libredesk",
++  "name": "Support",
++  "short_name": "Support",
+   "description": "Customer support desk",
+   "start_url": "/inboxes/assigned",
+   "scope": "/",
+diff --git a/frontend/shared-ui/components/PoweredBy.vue b/frontend/shared-ui/components/PoweredBy.vue
+index b6fd6d9..1b338ab 100644
+--- a/frontend/shared-ui/components/PoweredBy.vue
++++ b/frontend/shared-ui/components/PoweredBy.vue
+@@ -1,6 +1,6 @@
+ <template>
+   <a
+-    href="https://libredesk.io/"
++    href="https://orchestero.com/"
+     class="group rounded-sm text-center text-xs font-normal text-muted-foreground no-underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+     target="_blank"
+     rel="noopener noreferrer"
+@@ -8,7 +8,7 @@
+     {{ $t('helpCenter.poweredBy') }}
+     <span
+       class="transition-colors duration-150 can-hover:group-hover:text-foreground group-focus-visible:text-foreground motion-reduce:transition-none"
+-      >libredesk</span
++      >Orchestero</span
+     >
+   </a>
+ </template>
+-- 
+2.43.0
+

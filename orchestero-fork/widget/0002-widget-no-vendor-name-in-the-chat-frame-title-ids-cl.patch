@@ -1,0 +1,154 @@
+From 87e69b397118d95f313d20df8822b3f138db16bd Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Thu, 10 Dec 2026 17:18:01 +0100
+Subject: [PATCH 2/3] widget: no vendor name in the chat frame (title, ids,
+ classes, labels)
+
+---
+ Dockerfile.orchestero                                 |  6 +++---
+ frontend/apps/widget/index.html                       |  2 +-
+ frontend/apps/widget/src/App.vue                      |  4 ++--
+ .../apps/widget/src/composables/useReplyPreviews.js   |  2 +-
+ frontend/apps/widget/src/media/prepare.js             |  2 +-
+ static/widget.js                                      | 11 ++++++-----
+ 6 files changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/Dockerfile.orchestero b/Dockerfile.orchestero
+index d588da4..d814b53 100644
+--- a/Dockerfile.orchestero
++++ b/Dockerfile.orchestero
+@@ -1,14 +1,14 @@
+ # Libredesk v2.10.0 + Orchestero widget patch (voice messages, photo compression, upload progress/retry/cancel,
+ # camera, paste and drag-drop; iframe allows microphone/camera). Same layout as the official image
+ # (/libredesk/libredesk, config.toml, port 9000), so compose files only swap the image name.
+-#   docker build -f Dockerfile.orchestero -t libredesk-orchestero:v2.10.0-kit1 .
++#   docker build -f Dockerfile.orchestero -t libredesk-orchestero:v2.10.0-kit2 .
+ FROM node:22-bookworm AS frontend
+ WORKDIR /src
+ RUN corepack enable && corepack prepare pnpm@11.28.8 --activate
+ COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./frontend/
+ RUN cd frontend && pnpm install --frozen-lockfile
+ COPY . .
+-RUN cd frontend && export VITE_APP_VERSION=v2.10.0-kit1 && pnpm build:main && pnpm build:widget && pnpm build:widget-loader
++RUN cd frontend && export VITE_APP_VERSION=v2.10.0-kit2 && pnpm build:main && pnpm build:widget && pnpm build:widget-loader
+ 
+ FROM golang:1.27-bookworm AS backend
+ WORKDIR /src
+@@ -17,7 +17,7 @@ RUN go mod download && go install github.com/knadh/stuffbin/...@latest
+ COPY . .
+ COPY --from=frontend /src/frontend/dist ./frontend/dist
+ COPY --from=frontend /src/static/widget.min.js ./static/widget.min.js
+-RUN CGO_ENABLED=0 go build -ldflags="-X 'main.buildString=v2.10.0-kit1 (#94f7d1f orchestero)' -X 'main.versionString=v2.10.0' -X 'github.com/abhinavxd/libredesk/internal/version.Version=v2.10.0' -s -w" -o libredesk cmd/*.go \
++RUN CGO_ENABLED=0 go build -ldflags="-X 'main.buildString=v2.10.0-kit2 (#94f7d1f orchestero)' -X 'main.versionString=v2.10.0' -X 'github.com/abhinavxd/libredesk/internal/version.Version=v2.10.0' -s -w" -o libredesk cmd/*.go \
+  && /go/bin/stuffbin -a stuff -in libredesk -out libredesk frontend/dist i18n schema.sql static/email-templates static/public static/widget.min.js:static/widget.js
+ 
+ FROM alpine:3.24
+diff --git a/frontend/apps/widget/index.html b/frontend/apps/widget/index.html
+index 9dc8bce..50ab846 100644
+--- a/frontend/apps/widget/index.html
++++ b/frontend/apps/widget/index.html
+@@ -5,7 +5,7 @@
+   <meta charset="UTF-8" />
+   <meta name="robots" content="noindex, nofollow" />
+   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+-  <title>libredesk Chat Widget</title>
++  <title>Chat</title>
+   <link rel="preload" href="/static/public/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+   <link rel="stylesheet" href="/static/public/static/fonts.css" vite-ignore>
+ </head>
+diff --git a/frontend/apps/widget/src/App.vue b/frontend/apps/widget/src/App.vue
+index 1ccf75a..01ef50a 100644
+--- a/frontend/apps/widget/src/App.vue
++++ b/frontend/apps/widget/src/App.vue
+@@ -1,6 +1,6 @@
+ <template>
+   <div
+-    class="libredesk-widget-app text-foreground bg-background"
++    class="chat-widget-app text-foreground bg-background"
+     :class="{ dark: widgetStore.isDark, mobile: widgetStore.isMobileFullScreen }"
+     :style="customColorStyle"
+     @click.once="initAudioContext"
+@@ -259,7 +259,7 @@ watch(
+ </script>
+ 
+ <style scoped>
+-.libredesk-widget-app {
++.chat-widget-app {
+   width: 100vw;
+   height: 100dvh;
+   overflow: hidden;
+diff --git a/frontend/apps/widget/src/composables/useReplyPreviews.js b/frontend/apps/widget/src/composables/useReplyPreviews.js
+index 7bfc8fa..3719011 100644
+--- a/frontend/apps/widget/src/composables/useReplyPreviews.js
++++ b/frontend/apps/widget/src/composables/useReplyPreviews.js
+@@ -16,7 +16,7 @@ export function useReplyPreviews() {
+     () => [chat.getConversations, user.userID, widget.isDark, widget.isOpen, locale.value],
+     async () => {
+       await nextTick()
+-      const element = document.querySelector('.libredesk-widget-app')
++      const element = document.querySelector('.chat-widget-app')
+       if (!element) return
+       const style = getComputedStyle(element)
+       const previews = chat.getConversations
+diff --git a/frontend/apps/widget/src/media/prepare.js b/frontend/apps/widget/src/media/prepare.js
+index e46a69f..4a41a9c 100644
+--- a/frontend/apps/widget/src/media/prepare.js
++++ b/frontend/apps/widget/src/media/prepare.js
+@@ -1,6 +1,6 @@
+ // Client-side media handling for chat uploads (Orchestero patch): shrink photos before upload, check sizes, and
+ // give each file a clear reason when it cannot be sent. Video and audio are sent as recorded or picked; the
+-// server transcodes them (libredesk-media), because an in-browser re-encode is slow and battery-heavy.
++// server transcodes them (the desk's media worker), because an in-browser re-encode is slow and battery-heavy.
+ 
+ export const LIMITS = {
+   imageLongEdge: 2048,
+diff --git a/static/widget.js b/static/widget.js
+index cada280..8630880 100644
+--- a/static/widget.js
++++ b/static/widget.js
+@@ -180,7 +180,7 @@
+                 this.setupMobileDetection();
+                 this.setupEventListeners();
+             } catch (error) {
+-                console.error('Failed to initialize Libredesk Widget:', error);
++                console.error('Failed to initialize the chat widget:', error);
+             }
+         }
+ 
+@@ -330,12 +330,13 @@
+             this.widgetButtonWrapper = widgetButtonWrapper;
+ 
+             this.iframe = document.createElement('iframe');
+-            this.iframe.id = `libredesk-widget-${this.config.inboxID}`;
++            // No vendor name anywhere a visitor can see it (Orchestero patch): neutral id and the brand as title.
++            this.iframe.id = `support-chat-frame-${this.config.inboxID}`;
+             this.toggleButton.setAttribute('aria-controls', this.iframe.id);
+             this.iframe.src = `${this.config.baseURL}/widget?inbox_id=${encodeURIComponent(this.config.inboxID)}&parent_origin=${encodeURIComponent(window.location.origin)}` +
+                 (this.language ? `&lang=${encodeURIComponent(this.language)}` : '');
+             this.iframeLanguage = this.language;
+-            this.iframe.title = 'libredesk';
++            this.iframe.title = this.config.title || 'Chat';
+             // Voice messages and camera capture inside the chat (Orchestero patch): a cross-origin frame needs the
+             // page's permission to ask for the microphone and camera.
+             this.iframe.setAttribute('allow', 'microphone; camera; clipboard-write; autoplay');
+@@ -703,7 +704,7 @@
+ 
+         setLauncherIcon (open) {
+             this.toggleButton.setAttribute('aria-expanded', String(open));
+-            this.toggleButton.setAttribute('aria-label', this.previewData?.labels?.[open ? 'closeChat' : 'openChat'] || 'libredesk');
++            this.toggleButton.setAttribute('aria-label', this.previewData?.labels?.[open ? 'closeChat' : 'openChat'] || 'Chat');
+             const hidden = (deg) => this.reducedMotion ? 'none' : `rotate(${deg}deg) scale(0.9)`;
+             if (this.defaultIcon) {
+                 this.defaultIcon.style.opacity = open ? '0' : '1';
+@@ -1023,7 +1024,7 @@
+ 
+     window.initLibredesk = function (config = {}) {
+         if (window.Libredesk && window.Libredesk instanceof Libredesk) {
+-            console.warn('Libredesk Widget is already initialized');
++            console.warn('The chat widget is already initialized');
+             return window.Libredesk;
+         }
+         window.Libredesk = new Libredesk(config);
+-- 
+2.43.0
+

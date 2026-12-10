@@ -18,7 +18,7 @@ import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.reque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.2'
+FORK_REV = 'orch.3'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -28,25 +28,21 @@ SRC = f'https://github.com/abhinavxd/libredesk/archive/refs/tags/v{UPSTREAM}.tar
 SRC_NAME = f'libredesk-{VERSION}-source.tar.gz'
 CACHE = os.environ.get('LIBREDESK_FORK_CACHE', '/var/cache/libredesk-fork')
 BRAND = 'Support'
+# Chat widget built from source (orchestero/libredesk branch widget-media = v2.10.0 + widget/*.patch: voice notes,
+# photo compression, upload progress/retry/cancel, mic permission on the frame, no vendor name in the frame). The
+# built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
+# Corresponding Source.
+WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-721f2ff.tar.gz')
+WIDGET_SHA = 'd591f4f4f09f29c1038ce5ee94a295bc9cbacac10aa63f0bf9af96c3af0422bf'
 ICON = os.path.join(HERE, 'assets', 'orchestero-icon.png')  # company mark (orchestero.com apple-touch-icon, 180 px)
 BUBBLE = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" fill="{c}"/></svg>'
 
 # (embedded path, old, new, exact count). End-user surfaces first; agent UI strings that show on public pages after.
 PATCHES = [
-    # widget loader on the product sites: iframe title + launcher aria fallback are read by screen readers
-    ('/static/widget.js', 'this.iframe.title="libredesk"', 'this.iframe.title="Chat"', 1),
-    ('/static/widget.js', '||"libredesk")', '||"Chat")', 1),
-    ('/static/widget.js', 'console.error("Failed to initialize Libredesk Widget:",t)', 'console.error("Chat widget failed to start:",t)', 1),
-    ('/static/widget.js', 'console.warn("Libredesk Widget is already initialized")', 'console.warn("Chat widget already started")', 1),
-    # widget iframe document + PWA manifest
-    ('/frontend/dist/widget/index.html', '<title>libredesk Chat Widget</title>', '<title>Chat</title>', 1),
-    ('/frontend/dist/widget/manifest.webmanifest', '"name": "libredesk"', f'"name": "{BRAND}"', 1),
-    ('/frontend/dist/widget/manifest.webmanifest', '"short_name": "libredesk"', f'"short_name": "{BRAND}"', 1),
+    # (widget loader + widget frame: white-label in the widget source, see WIDGET_DIST)
     ('/frontend/dist/main/manifest.webmanifest', '"name": "libredesk"', f'"name": "{BRAND}"', 1),
     ('/frontend/dist/main/manifest.webmanifest', '"short_name": "libredesk"', f'"short_name": "{BRAND}"', 1),
     # "Powered by libredesk" component (widget: also switched off per inbox; main: login page footer)
-    ('/frontend/dist/widget/assets/index-HNWEFxv_.js', 'href:"https://libredesk.io/"', 'href:"https://orchestero.com/"', 1),
-    ('/frontend/dist/widget/assets/index-HNWEFxv_.js', 'motion-reduce:transition-none"},"libredesk",-1)', 'motion-reduce:transition-none"},"Orchestero",-1)', 1),
     ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'href:"https://libredesk.io/"', 'href:"https://orchestero.com/"', 1),
     ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'motion-reduce:transition-none"},"libredesk",-1)', 'motion-reduce:transition-none"},"Orchestero",-1)', 1),
     ('/frontend/dist/main/assets/UserLoginView-UTPnZAoY.js', '||"libredesk")', f'||"{BRAND}")', 1),
@@ -137,12 +133,31 @@ def corresponding_source(dest):
                 out.add(full, arcname=os.path.join(f'libredesk-{UPSTREAM}', 'orchestero-fork', os.path.relpath(full, HERE)))
 
 
+def widget_files():
+    if hashlib.sha256(open(WIDGET_DIST, 'rb').read()).hexdigest() != WIDGET_SHA:
+        sys.exit('build: widget dist sha256 mismatch')
+    out = {}
+    with tarfile.open(WIDGET_DIST) as t:
+        for m in t.getmembers():
+            if not m.isfile():
+                continue
+            if m.name.startswith('dist/widget/'):
+                out['/frontend/' + m.name] = t.extractfile(m).read()
+            elif m.name == 'static/widget.min.js':
+                out['/static/widget.js'] = t.extractfile(m).read()
+    if '/static/widget.js' not in out or '/frontend/dist/widget/index.html' not in out:
+        sys.exit('build: widget dist incomplete')
+    return out
+
+
 def build(check=False):
     rel = fetch(REL, REL_SHA)
     with tarfile.open(rel) as t:
         binary = t.extractfile('libredesk').read()
     head, z = unstuff(binary)
-    files = {n: z.read(n) for n in z.namelist()}
+    files = {n: z.read(n) for n in z.namelist() if not n.startswith('/frontend/dist/widget/')}
+    files.update(widget_files())
+    names = [n for n in z.namelist() if n in files] + sorted(k for k in files if k not in z.namelist())
     problems = []
     for path, old, new, count in PATCHES:
         d = files.get(path)
@@ -157,7 +172,7 @@ def build(check=False):
     if problems:
         sys.exit('build: patches do not apply:\n  ' + '\n  '.join(problems))
     if check:
-        print(f'fork: {len(PATCHES)} patches apply to upstream {UPSTREAM}')
+        print(f'fork: {len(PATCHES)} patches apply to upstream {UPSTREAM}; widget {os.path.basename(WIDGET_DIST)} ok')
         return 0
     work = tempfile.mkdtemp(prefix='libredesk-fork-')
     for k, v in images(work).items():
@@ -170,7 +185,7 @@ def build(check=False):
     files['/static/public/licenses.html'] = licenses_html(f'/static/public/source/{SRC_NAME}').encode()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as nz:
-        for n in z.namelist() + [k for k in files if k not in z.namelist()]:
+        for n in names + sorted(k for k in files if k not in names):
             info = z.getinfo(n) if n in z.namelist() else zipfile.ZipInfo(n, date_time=(2026, 12, 10, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             nz.writestr(info, files[n])
