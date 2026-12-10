@@ -1,6 +1,6 @@
 // Client-side media handling for chat uploads (Orchestero patch): shrink photos before upload, check sizes, and
 // give each file a clear reason when it cannot be sent. Video and audio are sent as recorded or picked; the
-// server transcodes them (libredesk-media), because an in-browser re-encode is slow and battery-heavy.
+// server transcodes them (the desk's media worker), because an in-browser re-encode is slow and battery-heavy.
 
 export const LIMITS = {
   imageLongEdge: 2048,

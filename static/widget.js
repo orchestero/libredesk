@@ -180,7 +180,7 @@
                 this.setupMobileDetection();
                 this.setupEventListeners();
             } catch (error) {
-                console.error('Failed to initialize Libredesk Widget:', error);
+                console.error('Failed to initialize the chat widget:', error);
             }
         }
 
@@ -330,12 +330,13 @@
             this.widgetButtonWrapper = widgetButtonWrapper;
 
             this.iframe = document.createElement('iframe');
-            this.iframe.id = `libredesk-widget-${this.config.inboxID}`;
+            // No vendor name anywhere a visitor can see it (Orchestero patch): neutral id and the brand as title.
+            this.iframe.id = `support-chat-frame-${this.config.inboxID}`;
             this.toggleButton.setAttribute('aria-controls', this.iframe.id);
             this.iframe.src = `${this.config.baseURL}/widget?inbox_id=${encodeURIComponent(this.config.inboxID)}&parent_origin=${encodeURIComponent(window.location.origin)}` +
                 (this.language ? `&lang=${encodeURIComponent(this.language)}` : '');
             this.iframeLanguage = this.language;
-            this.iframe.title = 'libredesk';
+            this.iframe.title = this.config.title || 'Chat';
             // Voice messages and camera capture inside the chat (Orchestero patch): a cross-origin frame needs the
             // page's permission to ask for the microphone and camera.
             this.iframe.setAttribute('allow', 'microphone; camera; clipboard-write; autoplay');
@@ -703,7 +704,7 @@
 
         setLauncherIcon (open) {
             this.toggleButton.setAttribute('aria-expanded', String(open));
-            this.toggleButton.setAttribute('aria-label', this.previewData?.labels?.[open ? 'closeChat' : 'openChat'] || 'libredesk');
+            this.toggleButton.setAttribute('aria-label', this.previewData?.labels?.[open ? 'closeChat' : 'openChat'] || 'Chat');
             const hidden = (deg) => this.reducedMotion ? 'none' : `rotate(${deg}deg) scale(0.9)`;
             if (this.defaultIcon) {
                 this.defaultIcon.style.opacity = open ? '0' : '1';
@@ -1023,7 +1024,7 @@
 
     window.initLibredesk = function (config = {}) {
         if (window.Libredesk && window.Libredesk instanceof Libredesk) {
-            console.warn('Libredesk Widget is already initialized');
+            console.warn('The chat widget is already initialized');
             return window.Libredesk;
         }
         window.Libredesk = new Libredesk(config);

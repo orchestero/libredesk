@@ -16,7 +16,7 @@ export function useReplyPreviews() {
     () => [chat.getConversations, user.userID, widget.isDark, widget.isOpen, locale.value],
     async () => {
       await nextTick()
-      const element = document.querySelector('.libredesk-widget-app')
+      const element = document.querySelector('.chat-widget-app')
       if (!element) return
       const style = getComputedStyle(element)
       const previews = chat.getConversations

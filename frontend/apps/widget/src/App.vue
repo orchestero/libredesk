@@ -1,6 +1,6 @@
 <template>
   <div
-    class="libredesk-widget-app text-foreground bg-background"
+    class="chat-widget-app text-foreground bg-background"
     :class="{ dark: widgetStore.isDark, mobile: widgetStore.isMobileFullScreen }"
     :style="customColorStyle"
     @click.once="initAudioContext"
@@ -259,7 +259,7 @@ watch(
 </script>
 
 <style scoped>
-.libredesk-widget-app {
+.chat-widget-app {
   width: 100vw;
   height: 100dvh;
   overflow: hidden;
