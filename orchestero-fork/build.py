@@ -18,7 +18,7 @@ import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.reque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.6'
+FORK_REV = 'orch.7'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -35,8 +35,8 @@ BRAND = 'Support'
 # photo compression, upload progress/retry/cancel, mic permission on the frame, no vendor name in the frame, attach
 # and voice before the first message). The built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
 # Corresponding Source.
-WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-82ec3aa.tar.gz')
-WIDGET_SHA = 'ba685653ca5d3e71205fa41bed033c00d2f34de69bc67f9812d94b552e8f538d'
+WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-3bade3d.tar.gz')
+WIDGET_SHA = 'a972c2ff642e6594ee30be26d15e38c4907d7f6200b1998723450ba916a088d5'
 ICON = os.path.join(HERE, 'assets', 'orchestero-icon.png')  # company mark (orchestero.com apple-touch-icon, 180 px)
 BUBBLE = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" fill="{c}"/></svg>'
 
