@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Build Orchestero's Libredesk: upstream release binary + our asset patches (white-label for end users) re-stuffed,
+as the local image orchestero/libredesk:<VERSION>.
+
+  python3 infra/libredesk/fork/build.py [--check]
+
+Why assets only: every end-user-visible "Libredesk" string lives in the files Libredesk embeds with stuffbin
+(widget loader, widget/admin index + manifests, public web/email templates, the PoweredBy component, i18n). The Go
+code is unchanged, so we take the signed-off upstream release binary (sha256 pinned below), replace the embedded zip
+and append the stuffbin ID again. Each patch must match exactly COUNT times or the build fails (an upstream bump
+that moves a string is caught, never silently skipped).
+
+AGPL-3.0 (no section-7 additional terms in upstream LICENSE, checked 2026-12-10): the modified program is offered
+to its network users at https://support.orchestero.com/static/public/licenses.html, which links the Corresponding
+Source tarball built here (upstream source at the tag + this fork directory) and served by the same binary.
+"""
+import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UPSTREAM = '2.10.0'
+FORK_REV = 'orch.2'
+VERSION = f'{UPSTREAM}-{FORK_REV}'
+IMAGE = f'orchestero/libredesk:{VERSION}'
+BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
+REL = f'https://github.com/abhinavxd/libredesk/releases/download/v{UPSTREAM}/libredesk_{UPSTREAM}_linux_amd64.tar.gz'
+REL_SHA = 'aa4a4416ac55d780b44d72c3a845a508cea79fa3c4a3b67ffbc663a30b4f4e2a'
+SRC = f'https://github.com/abhinavxd/libredesk/archive/refs/tags/v{UPSTREAM}.tar.gz'
+SRC_NAME = f'libredesk-{VERSION}-source.tar.gz'
+CACHE = os.environ.get('LIBREDESK_FORK_CACHE', '/var/cache/libredesk-fork')
+BRAND = 'Support'
+ICON = os.path.join(HERE, 'assets', 'orchestero-icon.png')  # company mark (orchestero.com apple-touch-icon, 180 px)
+BUBBLE = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" fill="{c}"/></svg>'
+
+# (embedded path, old, new, exact count). End-user surfaces first; agent UI strings that show on public pages after.
+PATCHES = [
+    # widget loader on the product sites: iframe title + launcher aria fallback are read by screen readers
+    ('/static/widget.js', 'this.iframe.title="libredesk"', 'this.iframe.title="Chat"', 1),
+    ('/static/widget.js', '||"libredesk")', '||"Chat")', 1),
+    ('/static/widget.js', 'console.error("Failed to initialize Libredesk Widget:",t)', 'console.error("Chat widget failed to start:",t)', 1),
+    ('/static/widget.js', 'console.warn("Libredesk Widget is already initialized")', 'console.warn("Chat widget already started")', 1),
+    # widget iframe document + PWA manifest
+    ('/frontend/dist/widget/index.html', '<title>libredesk Chat Widget</title>', '<title>Chat</title>', 1),
+    ('/frontend/dist/widget/manifest.webmanifest', '"name": "libredesk"', f'"name": "{BRAND}"', 1),
+    ('/frontend/dist/widget/manifest.webmanifest', '"short_name": "libredesk"', f'"short_name": "{BRAND}"', 1),
+    ('/frontend/dist/main/manifest.webmanifest', '"name": "libredesk"', f'"name": "{BRAND}"', 1),
+    ('/frontend/dist/main/manifest.webmanifest', '"short_name": "libredesk"', f'"short_name": "{BRAND}"', 1),
+    # "Powered by libredesk" component (widget: also switched off per inbox; main: login page footer)
+    ('/frontend/dist/widget/assets/index-HNWEFxv_.js', 'href:"https://libredesk.io/"', 'href:"https://orchestero.com/"', 1),
+    ('/frontend/dist/widget/assets/index-HNWEFxv_.js', 'motion-reduce:transition-none"},"libredesk",-1)', 'motion-reduce:transition-none"},"Orchestero",-1)', 1),
+    ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'href:"https://libredesk.io/"', 'href:"https://orchestero.com/"', 1),
+    ('/frontend/dist/main/assets/PoweredBy-4uUPGdvU.js', 'motion-reduce:transition-none"},"libredesk",-1)', 'motion-reduce:transition-none"},"Orchestero",-1)', 1),
+    ('/frontend/dist/main/assets/UserLoginView-UTPnZAoY.js', '||"libredesk")', f'||"{BRAND}")', 1),
+    # public web pages (CSAT, help center) + mails
+    ('/static/public/web-templates/index.html', 'Powered by <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', '', 1),
+    ('/static/public/web-templates/help/classic/layout.html', ' <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', ' <a target="_blank" rel="noreferrer" href="https://orchestero.com/">Orchestero</a>', 1),
+    ('/static/public/web-templates/help/docs/layout.html', ' <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', ' <a target="_blank" rel="noreferrer" href="https://orchestero.com/">Orchestero</a>', 1),
+    ('/static/email-templates/base.html', '<span>Powered by <a href="https://libredesk.io/" target="_blank" style="color: #71717a; text-decoration: none;">libredesk</a></span>', '<span></span>', 1),
+    ('/static/email-templates/welcome.html', 'Welcome to libredesk', 'Welcome', 1),
+    ('/i18n/en-US.json', '"globals.messages.welcomeToLibredesk": "Welcome to Libredesk"', '"globals.messages.welcomeToLibredesk": "Welcome"', 1),
+]
+
+
+def fetch(url, sha=None):
+    os.makedirs(CACHE, exist_ok=True)
+    p = os.path.join(CACHE, os.path.basename(url))
+    if not os.path.exists(p):
+        with urllib.request.urlopen(url, timeout=120) as r, open(p + '.part', 'wb') as f:
+            f.write(r.read())
+        os.replace(p + '.part', p)
+    if sha and hashlib.sha256(open(p, 'rb').read()).hexdigest() != sha:
+        sys.exit(f'build: sha256 mismatch for {url}')
+    return p
+
+
+def ff(args):
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', *args], check=True)
+
+
+def images(work):
+    """Replacement images: plain chat bubble for the widget launcher (upstream's has their star mark), the company
+    icon for favicons, login logo and PWA icons."""
+    icon = ICON
+    out = {}
+    for c, name in (('white', 'launcher-logo.png'), ('black', 'launcher-logo-black.png')):
+        svg = os.path.join(work, f'b-{c}.svg')
+        open(svg, 'w').write(BUBBLE.format(c=c))
+        ff(['-i', svg, '-frames:v', '1', os.path.join(work, name)])
+        out[f'/static/public/{name}'] = open(os.path.join(work, name), 'rb').read()
+    for app in ('main', 'widget'):
+        for name, size in (('images/logo.png', 128), ('images/pwa-icon-192.png', 192), ('images/pwa-icon-512.png', 512)):
+            p = os.path.join(work, f'{app}-{os.path.basename(name)}')
+            ff(['-i', icon, '-vf', f'scale={size}:{size}:flags=lanczos', '-frames:v', '1', p])
+            out[f'/frontend/dist/{app}/{name}'] = open(p, 'rb').read()
+        p = os.path.join(work, f'{app}-favicon.ico')
+        ff(['-i', icon, '-vf', 'scale=32:32:flags=lanczos', '-frames:v', '1', '-f', 'ico', p])
+        out[f'/frontend/dist/{app}/favicon.ico'] = open(p, 'rb').read()
+    return out
+
+
+def unstuff(binary):
+    tail = binary[-24:]
+    if tail[:8] != b'stuffbin':
+        sys.exit('build: upstream binary has no stuffbin ID')
+    bl, zl = struct.unpack('>QQ', tail[8:])
+    return binary[:bl], zipfile.ZipFile(io.BytesIO(binary[bl:bl + zl]))
+
+
+def licenses_html(src_url):
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Licenses</title>
+<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;color:#18181b}}
+code{{background:#f4f4f5;padding:1px 4px;border-radius:4px}}</style></head><body>
+<h1>Licenses</h1>
+<p>The chat service on this host runs a modified version of <a href="https://github.com/abhinavxd/libredesk">Libredesk</a>
+{UPSTREAM}, Copyright its authors, licensed under the
+<a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU Affero General Public License v3.0</a>.
+You can redistribute and/or modify it under the terms of that license. It comes with no warranty.</p>
+<p>Corresponding Source of the running version ({VERSION}): <a href="{src_url}">{SRC_NAME}</a>
+(upstream source at tag v{UPSTREAM} plus our modifications and build script).</p>
+</body></html>
+'''
+
+
+def corresponding_source(dest):
+    """Upstream source tarball at the tag + this fork directory (patches + build script) in one tar.gz."""
+    up = fetch(SRC)
+    with tarfile.open(dest, 'w:gz') as out:
+        with tarfile.open(up) as t:
+            for m in t.getmembers():
+                f = t.extractfile(m) if m.isfile() else None
+                out.addfile(m, f)
+        for root, _, files in os.walk(HERE):
+            for fn in sorted(files):
+                if fn.endswith(('.pyc',)):
+                    continue
+                full = os.path.join(root, fn)
+                out.add(full, arcname=os.path.join(f'libredesk-{UPSTREAM}', 'orchestero-fork', os.path.relpath(full, HERE)))
+
+
+def build(check=False):
+    rel = fetch(REL, REL_SHA)
+    with tarfile.open(rel) as t:
+        binary = t.extractfile('libredesk').read()
+    head, z = unstuff(binary)
+    files = {n: z.read(n) for n in z.namelist()}
+    problems = []
+    for path, old, new, count in PATCHES:
+        d = files.get(path)
+        if d is None:
+            problems.append(f'missing file {path}')
+            continue
+        n = d.count(old.encode())
+        if n != count:
+            problems.append(f'{path}: expected {count}x {old[:50]!r}, found {n}')
+            continue
+        files[path] = d.replace(old.encode(), new.encode())
+    if problems:
+        sys.exit('build: patches do not apply:\n  ' + '\n  '.join(problems))
+    if check:
+        print(f'fork: {len(PATCHES)} patches apply to upstream {UPSTREAM}')
+        return 0
+    work = tempfile.mkdtemp(prefix='libredesk-fork-')
+    for k, v in images(work).items():
+        if k not in files:
+            sys.exit(f'build: image {k} not in upstream assets')
+        files[k] = v
+    src = os.path.join(work, SRC_NAME)
+    corresponding_source(src)
+    files[f'/static/public/source/{SRC_NAME}'] = open(src, 'rb').read()
+    files['/static/public/licenses.html'] = licenses_html(f'/static/public/source/{SRC_NAME}').encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as nz:
+        for n in z.namelist() + [k for k in files if k not in z.namelist()]:
+            info = z.getinfo(n) if n in z.namelist() else zipfile.ZipInfo(n, date_time=(2026, 12, 10, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            nz.writestr(info, files[n])
+    zb = buf.getvalue()
+    out = head + zb + b'stuffbin' + struct.pack('>QQ', len(head), len(zb))
+    open(os.path.join(work, 'libredesk'), 'wb').write(out)
+    os.chmod(os.path.join(work, 'libredesk'), 0o755)
+    with open(os.path.join(work, 'Dockerfile'), 'w') as f:
+        f.write(f'FROM {BASE_IMAGE}\nCOPY libredesk /libredesk/libredesk\n'
+                f'LABEL org.opencontainers.image.version="{VERSION}" '
+                f'org.opencontainers.image.source="https://support.orchestero.com/static/public/licenses.html" '
+                f'org.opencontainers.image.licenses="AGPL-3.0-only"\n')
+    subprocess.run(['docker', 'build', '-q', '-t', IMAGE, work], check=True, stdout=subprocess.DEVNULL)
+    v = subprocess.run(['docker', 'run', '--rm', '--entrypoint', './libredesk', IMAGE, '--version'],
+                       capture_output=True, text=True)
+    subprocess.run(['rm', '-rf', work])
+    print(f'built {IMAGE} ({len(PATCHES)} patches, source {SRC_NAME}); {(v.stdout or v.stderr).strip().splitlines()[0][:80]}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(build('--check' in sys.argv[1:]))
