@@ -52,7 +52,7 @@
             :fileUploadEnabled="config.features?.file_upload || false"
             :emojiEnabled="config.features?.emoji || false"
             :uploading="isUploading"
-            :canUploadFiles="!!chatStore.currentConversation?.uuid"
+            :canUploadFiles="true"
             :disabled="isSending || recording"
             :t="tr"
             @fileUpload="handleFileUpload"
@@ -287,10 +287,35 @@ const uploads = useUploads({
   }
 })
 
+// Attach and voice show before the first message too (Orchestero patch): a file sent first starts the conversation
+// with the typed text, else with the file names ("Voice message" for a recording), then uploads into it.
+const startConversationFor = async (files) => {
+  const typed = newMessage.value.trim()
+  const names = files.map((f) =>
+    (f.type || '').startsWith('audio/') ? tr('media.voice.message', 'Voice message') : f.name || tr('media.file', 'File')
+  )
+  const text = (typed || names.join(', ')).slice(0, 1000)
+  if (typed) newMessage.value = ''
+  isSending.value = true
+  try {
+    await initChatConversation(text)
+    emit('error', '')
+  } catch (error) {
+    if (typed) newMessage.value = typed
+    emit('error', handleHTTPError(error).message)
+    return null
+  } finally {
+    isSending.value = false
+  }
+  return chatStore.currentConversation?.uuid || null
+}
+
 const queueFiles = async (files) => {
-  const uuid = chatStore.currentConversation?.uuid
-  if (!uuid || !files?.length) return
+  if (!files?.length) return
   if (!config.value.features?.file_upload) return
+  if (isSending.value) return
+  const uuid = chatStore.currentConversation?.uuid || (await startConversationFor(files))
+  if (!uuid) return
   emit('error', '')
   refused.value = await uploads.add(uuid, files)
 }
