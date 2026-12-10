@@ -8,17 +8,32 @@
       class="px-2 pb-2"
       @select="sendQuickReply"
     />
+    <!-- Attachments in flight: progress, cancel, retry (Orchestero patch) -->
+    <UploadQueue :items="uploads.items" :t="tr" @cancel="uploads.cancel" @retry="uploads.retry" />
+    <p v-if="refused.length" class="px-3 pt-2 text-xs text-destructive" role="alert" data-testid="upload-refused">
+      {{ refused.join(' ') }}
+    </p>
     <!-- Message Input -->
-    <div class="p-2 border-t">
+    <div
+      class="p-2 border-t"
+      :class="{ 'ring-2 ring-primary ring-inset': dragging }"
+      @dragover.prevent="onDragOver"
+      @dragleave="dragging = false"
+      @drop.prevent="onDrop"
+    >
       <!-- Unified Input Container -->
       <div
         class="border border-input rounded-lg bg-background transition-colors duration-150 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring"
       >
         <!-- Textarea Container -->
-        <div class="p-2">
+        <div v-if="recording" class="p-2">
+          <VoiceRecorder :t="tr" @send="(f) => queueFiles([f])" @close="recording = false" />
+        </div>
+        <div v-show="!recording" class="p-2">
           <Textarea
             v-model="newMessage"
             @keydown="handleKeydown"
+            @paste="onPaste"
             @input="handleTyping"
             :aria-label="$t('globals.terms.typeMessage')"
             :placeholder="$t('globals.terms.typeMessage')"
@@ -38,8 +53,10 @@
             :emojiEnabled="config.features?.emoji || false"
             :uploading="isUploading"
             :canUploadFiles="!!chatStore.currentConversation?.uuid"
-            :disabled="isSending"
+            :disabled="isSending || recording"
+            :t="tr"
             @fileUpload="handleFileUpload"
+            @voice="recording = true"
             @emojiSelect="handleEmojiSelect"
           />
 
@@ -73,6 +90,10 @@ import { handleHTTPError } from '@shared-ui/utils/http.js'
 import { sendWidgetTyping } from '@widget/websocket.js'
 import { useTypingIndicator } from '@shared-ui/composables/useTypingIndicator.js'
 import MessageInputActions from './MessageInputActions.vue'
+import UploadQueue from './UploadQueue.vue'
+import VoiceRecorder from './VoiceRecorder.vue'
+import { useUploads } from '@widget/media/useUploads.js'
+import { useI18n } from 'vue-i18n'
 import api, { saveSession } from '@widget/api/index.js'
 
 import { useProactiveStore } from '@widget/store/proactive.js'
@@ -233,50 +254,67 @@ const handleKeydown = (event) => {
   }
 }
 
-// File upload handler
-const handleFileUpload = async (files) => {
-  if (!chatStore.currentConversation.uuid || files.length === 0) return
+// Attachments (Orchestero patch): photos are compressed in the browser, every file is size-checked with a clear
+// message, uploads show progress, retry on a flaky network, can be cancelled, and a failed one keeps a Retry button.
+const { t: i18nT, te } = useI18n()
+const tr = (key, fallback, params) => (te(key) ? i18nT(key, params || {}) : fallback)
+const recording = ref(false)
+const dragging = ref(false)
+const refused = ref([])
+const author = () => (userStore.isVisitor ? 'visitor' : 'contact')
 
-  isUploading.value = true
-  emit('error', '')
-
-  // Create pending file message immediately
-  const fileNames = Array.from(files)
-    .map((f) => f.name)
-    .join(', ')
-
-  const trimmedFileNames =
-    fileNames.length > 40 ? fileNames.slice(0, 40).trimEnd() + '...' : fileNames
-  const pendingMessage = `${trimmedFileNames}`
-  const tempMessageID = chatStore.addPendingMessage(
-    chatStore.currentConversation.uuid,
-    pendingMessage,
-    userStore.isVisitor ? 'visitor' : 'contact',
-    userStore.userID,
-    Array.from(files)
-  )
-
-  try {
-    const resp = await api.uploadMedia(chatStore.currentConversation.uuid, files)
-
-    if (tempMessageID && resp.data.data) {
-      chatStore.replaceMessage(chatStore.currentConversation.uuid, tempMessageID, resp.data.data)
-    }
-    if (resp.data.data) {
-      chatStore.updateConversationListLastMessage(
-        chatStore.currentConversation.uuid,
-        resp.data.data
-      )
-    }
-  } catch (error) {
-    // Remove failed upload message
-    if (tempMessageID) {
-      chatStore.removeMessage(chatStore.currentConversation.uuid, tempMessageID)
-    }
-    emit('error', handleHTTPError(error).message)
-  } finally {
-    isUploading.value = false
+const uploads = useUploads({
+  t: tr,
+  upload: async (conversationUUID, file, onProgress, signal) => {
+    const resp = await api.uploadMedia(conversationUUID, [file], { onProgress, signal })
+    return resp.data.data
+  },
+  onStart: (item) => {
+    if (item.pendingID) return
+    item.pendingID = chatStore.addPendingMessage(item.conversationUUID, item.name, author(), userStore.userID, [item.file])
+    isUploading.value = true
+  },
+  onDone: (item, message) => {
+    if (item.pendingID && message) chatStore.replaceMessage(item.conversationUUID, item.pendingID, message)
+    if (message) chatStore.updateConversationListLastMessage(item.conversationUUID, message)
+    item.pendingID = null
+    isUploading.value = uploads.items.some((i) => i !== item && i.status === 'uploading')
+  },
+  onFail: (item) => {
+    if (item.pendingID) chatStore.removeMessage(item.conversationUUID, item.pendingID)
+    item.pendingID = null
+    isUploading.value = uploads.items.some((i) => i !== item && i.status === 'uploading')
   }
+})
+
+const queueFiles = async (files) => {
+  const uuid = chatStore.currentConversation?.uuid
+  if (!uuid || !files?.length) return
+  if (!config.value.features?.file_upload) return
+  emit('error', '')
+  refused.value = await uploads.add(uuid, files)
+}
+
+// File picker / camera
+const handleFileUpload = (files) => queueFiles(Array.from(files))
+
+// Paste a screenshot or a copied file into the message box.
+const onPaste = (event) => {
+  const files = Array.from(event.clipboardData?.files || [])
+  if (files.length) {
+    event.preventDefault()
+    queueFiles(files)
+  }
+}
+
+// Drag and drop onto the composer.
+const onDragOver = (event) => {
+  if (Array.from(event.dataTransfer?.types || []).includes('Files')) dragging.value = true
+}
+const onDrop = (event) => {
+  dragging.value = false
+  const files = Array.from(event.dataTransfer?.files || [])
+  if (files.length) queueFiles(files)
 }
 
 // Handle emoji selection.

@@ -1,0 +1,29 @@
+# Libredesk v2.10.0 + Orchestero widget patch (voice messages, photo compression, upload progress/retry/cancel,
+# camera, paste and drag-drop; iframe allows microphone/camera). Same layout as the official image
+# (/libredesk/libredesk, config.toml, port 9000), so compose files only swap the image name.
+#   docker build -f Dockerfile.orchestero -t libredesk-orchestero:v2.10.0-kit1 .
+FROM node:22-bookworm AS frontend
+WORKDIR /src
+RUN corepack enable && corepack prepare pnpm@11.28.8 --activate
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./frontend/
+RUN cd frontend && pnpm install --frozen-lockfile
+COPY . .
+RUN cd frontend && export VITE_APP_VERSION=v2.10.0-kit1 && pnpm build:main && pnpm build:widget && pnpm build:widget-loader
+
+FROM golang:1.27-bookworm AS backend
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download && go install github.com/knadh/stuffbin/...@latest
+COPY . .
+COPY --from=frontend /src/frontend/dist ./frontend/dist
+COPY --from=frontend /src/static/widget.min.js ./static/widget.min.js
+RUN CGO_ENABLED=0 go build -ldflags="-X 'main.buildString=v2.10.0-kit1 (#94f7d1f orchestero)' -X 'main.versionString=v2.10.0' -X 'github.com/abhinavxd/libredesk/internal/version.Version=v2.10.0' -s -w" -o libredesk cmd/*.go \
+ && /go/bin/stuffbin -a stuff -in libredesk -out libredesk frontend/dist i18n schema.sql static/email-templates static/public static/widget.min.js:static/widget.js
+
+FROM alpine:3.24
+RUN apk --no-cache add ca-certificates tzdata
+WORKDIR /libredesk
+COPY --from=backend /src/libredesk .
+COPY config.sample.toml config.toml
+EXPOSE 9000
+CMD ["./libredesk"]

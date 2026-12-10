@@ -95,7 +95,7 @@ export const useChatStore = defineStore('chat', () => {
         active_at: null
       },
       attachments: [],
-      uuid: `pending-${Date.now()}`,
+      uuid: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       status: files.length > 0 ? 'uploading' : 'sending',
       created_at: new Date().toISOString()
     }

@@ -336,6 +336,9 @@
                 (this.language ? `&lang=${encodeURIComponent(this.language)}` : '');
             this.iframeLanguage = this.language;
             this.iframe.title = 'libredesk';
+            // Voice messages and camera capture inside the chat (Orchestero patch): a cross-origin frame needs the
+            // page's permission to ask for the microphone and camera.
+            this.iframe.setAttribute('allow', 'microphone; camera; clipboard-write; autoplay');
             this.iframe.style.cssText = `
                 position: fixed;
                 border: none;

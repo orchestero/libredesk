@@ -150,7 +150,10 @@ const sendChatMessage = (uuid, data) =>
 const submitHandoffForm = (uuid, formData) =>
   http.post(`/api/v1/widget/chat/conversations/${uuid}/handoff-form`, { form_data: formData })
 const closeChatConversation = (uuid) => http.post(`/api/v1/widget/chat/conversations/${uuid}/close`)
-const uploadMedia = (conversationUUID, files) => {
+// `options.onProgress(fraction)` and `options.signal` (AbortController) for the progress bar and Cancel
+// (Orchestero patch). No overall timeout for large videos on slow links; a stalled upload is cancelled by the user
+// or retried by the caller.
+const uploadMedia = (conversationUUID, files, options = {}) => {
   const formData = new FormData()
   formData.append('conversation_uuid', conversationUUID)
   for (let i = 0; i < files.length; i++) {
@@ -158,7 +161,11 @@ const uploadMedia = (conversationUUID, files) => {
   }
   return http.post('/api/v1/widget/media/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
-    timeout: 120000
+    timeout: options.timeout ?? 0,
+    signal: options.signal,
+    onUploadProgress: (e) => {
+      if (options.onProgress && e.total) options.onProgress(Math.min(1, e.loaded / e.total))
+    }
   })
 }
 const updateConversationLastSeen = (uuid) =>
