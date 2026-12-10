@@ -18,7 +18,7 @@ import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.reque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.5'
+FORK_REV = 'orch.6'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -32,11 +32,11 @@ SOURCE_REPO = 'https://github.com/orchestero/libredesk'
 CACHE = os.environ.get('LIBREDESK_FORK_CACHE', '/var/cache/libredesk-fork')
 BRAND = 'Support'
 # Chat widget built from source (orchestero/libredesk branch widget-media = v2.10.0 + widget/*.patch: voice notes,
-# photo compression, upload progress/retry/cancel, mic permission on the frame, no vendor name in the frame). The
-# built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
+# photo compression, upload progress/retry/cancel, mic permission on the frame, no vendor name in the frame, attach
+# and voice before the first message). The built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
 # Corresponding Source.
-WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-721f2ff.tar.gz')
-WIDGET_SHA = 'd591f4f4f09f29c1038ce5ee94a295bc9cbacac10aa63f0bf9af96c3af0422bf'
+WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-82ec3aa.tar.gz')
+WIDGET_SHA = 'ba685653ca5d3e71205fa41bed033c00d2f34de69bc67f9812d94b552e8f538d'
 ICON = os.path.join(HERE, 'assets', 'orchestero-icon.png')  # company mark (orchestero.com apple-touch-icon, 180 px)
 BUBBLE = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" fill="{c}"/></svg>'
 
