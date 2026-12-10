@@ -276,6 +276,9 @@ const uploads = useUploads({
   },
   onDone: (item, message) => {
     if (item.pendingID && message) chatStore.replaceMessage(item.conversationUUID, item.pendingID, message)
+    // A conversation reload during the upload (the socket's resync right after a file started the conversation)
+    // drops the pending bubble, so the replace above finds nothing: add the sent message (deduplicated by uuid).
+    if (message) chatStore.addMessageToConversation(item.conversationUUID, message)
     if (message) chatStore.updateConversationListLastMessage(item.conversationUUID, message)
     item.pendingID = null
     isUploading.value = uploads.items.some((i) => i !== item && i.status === 'uploading')
