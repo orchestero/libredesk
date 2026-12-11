@@ -1,0 +1,37 @@
+From 737e0a9814c24b8e1a3217fe73d7ad50d27f818b Mon Sep 17 00:00:00 2001
+From: Orchestero Hermes <team@orchestero.com>
+Date: Fri, 11 Dec 2026 03:34:08 +0100
+Subject: [PATCH] widget: Escape closes the chat (unless a menu or dialog is
+ open)
+
+---
+ frontend/apps/widget/src/App.vue | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/frontend/apps/widget/src/App.vue b/frontend/apps/widget/src/App.vue
+index 01ef50a7..894f75bc 100644
+--- a/frontend/apps/widget/src/App.vue
++++ b/frontend/apps/widget/src/App.vue
+@@ -68,8 +68,19 @@ watch(
+   { immediate: true }
+ )
+ 
++// Escape closes the chat like the close button (keyboard focus is inside this frame while typing, so the host
++// page never sees the key). An open menu, dialog or select takes Escape first: checked in the capture phase,
++// before the menu's own handler removes it.
++const OPEN_LAYER = '[data-dismissable-layer], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
++const onEscape = (event) => {
++  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
++  if (document.querySelector(OPEN_LAYER)) return
++  widgetStore.closeWidget()
++}
++
+ onMounted(() => {
+   setupParentMessageListeners()
++  window.addEventListener('keydown', onEscape, true)
+   window.parent.postMessage({ type: 'VUE_APP_READY' }, '*')
+ })
+ 
+-- 
+2.43.0
+

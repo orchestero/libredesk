@@ -14,11 +14,11 @@ AGPL-3.0 (no section-7 additional terms in upstream LICENSE, checked 2026-12-10)
 to its network users at https://support.orchestero.com/static/public/licenses.html, which links the Corresponding
 Source tarball built here (upstream source at the tag + this fork directory) and served by the same binary.
 """
-import hashlib, io, os, struct, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
+import hashlib, io, json, os, struct, subprocess, sys, tarfile, tempfile, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.7'
+FORK_REV = 'orch.9'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -33,12 +33,31 @@ CACHE = os.environ.get('LIBREDESK_FORK_CACHE', '/var/cache/libredesk-fork')
 BRAND = 'Support'
 # Chat widget built from source (orchestero/libredesk branch widget-media = v2.10.0 + widget/*.patch: voice notes,
 # photo compression, upload progress/retry/cancel, mic permission on the frame, no vendor name in the frame, attach
-# and voice before the first message). The built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
+# and voice before the first message, Escape closes the chat). The built frontend/dist/widget tree + static/widget.min.js replace upstream's embedded widget; the patches ship in the
 # Corresponding Source.
-WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-3bade3d.tar.gz')
-WIDGET_SHA = 'a972c2ff642e6594ee30be26d15e38c4907d7f6200b1998723450ba916a088d5'
+WIDGET_DIST = os.path.join(HERE, 'widget', 'widget-dist-737e0a9.tar.gz')
+WIDGET_SHA = '2d5bf4769a53a2beec44ab53cfc9043b8ac8bf2c6d5ddbd073da98eaa35fcd52'
 ICON = os.path.join(HERE, 'assets', 'orchestero-icon.png')  # company mark (orchestero.com apple-touch-icon, 180 px)
 BUBBLE = '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" fill="{c}"/></svg>'
+
+# Extra widget languages (owner 2026-12-11: Vietnamese product sites showed an English chat). i18n/<code>.json here =
+# our translation of what the chat widget shows, layered on upstream en-US.json (so every other key stays English);
+# the server lists and serves them like upstream languages. An inbox uses one via `language` (libredesk-ops).
+LOCALES = {'vi-VN': 'Tiếng Việt'}
+
+
+def locale_files(files, problems):
+    base = json.loads(files['/i18n/en-US.json'])
+    out = {}
+    for code, name in LOCALES.items():
+        t = json.load(open(os.path.join(HERE, 'i18n', f'{code}.json')))
+        moved = sorted(set(t['upstream']) - set(base))
+        if moved:  # an upstream bump renamed a key: fix the translation instead of shipping a dead one
+            problems.append(f'i18n {code}: not in upstream en-US: {", ".join(moved[:5])}')
+        out[f'/i18n/{code}.json'] = json.dumps({**base, **t['upstream'], **t['widget'], '_.code': code, '_.name': name},
+                                               ensure_ascii=False, indent=2).encode()
+    return out
+
 
 # (embedded path, old, new, exact count). End-user surfaces first; agent UI strings that show on public pages after.
 PATCHES = [
@@ -102,6 +121,19 @@ def images(work):
         ff(['-i', icon, '-vf', 'scale=32:32:flags=lanczos', '-frames:v', '1', '-f', 'ico', p])
         out[f'/frontend/dist/{app}/favicon.ico'] = open(p, 'rb').read()
     return out
+
+
+LOGOS = os.path.join(HERE, 'assets', 'logos')
+
+
+def logo_files():
+    """Each product's logo/app icon (256 px PNG from the product's site/repo), the chat header and bot avatar
+    (libredesk-ops inboxes / avatars): /static/public/logos/<products.json id>.png."""
+    ids = [p['id'] for p in json.load(open(os.path.join(HERE, '..', 'products.json')))['products']]
+    missing = [i for i in ids if not os.path.exists(os.path.join(LOGOS, f'{i}.png'))]
+    if missing:
+        sys.exit(f'build: no logo for {", ".join(missing)} (fork/assets/logos/<id>.png)')
+    return {f'/static/public/logos/{i}.png': open(os.path.join(LOGOS, f'{i}.png'), 'rb').read() for i in ids}
 
 
 def unstuff(binary):
@@ -182,16 +214,21 @@ def build(check=False):
             problems.append(f'{path}: expected {count}x {old[:50]!r}, found {n}')
             continue
         files[path] = d.replace(old.encode(), new.encode())
+    if '/i18n/en-US.json' in files:
+        files.update(locale_files(files, problems))
     if problems:
         sys.exit('build: patches do not apply:\n  ' + '\n  '.join(problems))
     if check:
-        print(f'fork: {len(PATCHES)} patches apply to upstream {UPSTREAM}; widget {os.path.basename(WIDGET_DIST)} ok')
+        logo_files()
+        print(f'fork: {len(PATCHES)} patches apply to upstream {UPSTREAM}; widget {os.path.basename(WIDGET_DIST)} ok; '
+              f'languages {", ".join(LOCALES)} ok')
         return 0
     work = tempfile.mkdtemp(prefix='libredesk-fork-')
     for k, v in images(work).items():
         if k not in files:
             sys.exit(f'build: image {k} not in upstream assets')
         files[k] = v
+    files.update(logo_files())
     src = os.path.join(work, SRC_NAME)
     corresponding_source(src)
     files[f'/static/public/source/{SRC_NAME}'] = open(src, 'rb').read()
