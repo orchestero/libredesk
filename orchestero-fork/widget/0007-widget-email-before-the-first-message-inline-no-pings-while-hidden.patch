@@ -1,0 +1,302 @@
+From c5d133e71b0a46b07a08b4505732ce64ce07c9cb Mon Sep 17 00:00:00 2001
+From: Orchestero Bot <team@orchestero.com>
+Date: Fri, 11 Dec 2026 12:31:29 +0100
+Subject: [PATCH] widget: email before the first message inline above the
+ composer (visitors); no pings while the tab is hidden (presence)
+
+---
+ .../widget/src/components/MessageInput.vue    | 80 +++++++++++++++++--
+ frontend/apps/widget/src/utils/preChatForm.js | 32 ++++++++
+ .../apps/widget/src/utils/preChatForm.test.js | 38 ++++++++-
+ frontend/apps/widget/src/views/ChatView.vue   |  7 +-
+ frontend/apps/widget/src/websocket.js         |  8 ++
+ 5 files changed, 158 insertions(+), 7 deletions(-)
+
+diff --git a/frontend/apps/widget/src/components/MessageInput.vue b/frontend/apps/widget/src/components/MessageInput.vue
+index e803cd8f..28cd7045 100644
+--- a/frontend/apps/widget/src/components/MessageInput.vue
++++ b/frontend/apps/widget/src/components/MessageInput.vue
+@@ -13,10 +13,39 @@
+     <p v-if="refused.length" class="px-3 pt-2 text-xs text-destructive" role="alert" data-testid="upload-refused">
+       {{ refused.join(' ') }}
+     </p>
++    <!-- Email before the first message (Orchestero patch): visitors without an identity give it once, so a reply
++         reaches them by email when they have left the site -->
++    <div v-if="askEmail" class="px-3 pt-2 border-t space-y-1" data-testid="prechat-email">
++      <label :for="emailInputId" class="text-xs font-medium text-foreground">
++        {{ emailField.label || $t('globals.terms.email') }}
++      </label>
++      <input
++        :id="emailInputId"
++        v-model="visitorEmail"
++        type="email"
++        inputmode="email"
++        autocomplete="email"
++        maxlength="254"
++        :placeholder="emailField.placeholder || ''"
++        :aria-invalid="emailTouched && !emailOk"
++        :disabled="isSending"
++        class="w-full h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
++        @blur="emailTouched = true"
++        @keydown.enter.prevent="focusTextarea"
++      />
++      <p v-if="emailTouched && visitorEmail && !emailOk" class="text-xs text-destructive" role="alert">
++        {{ $t('validation.invalidEmail') }}
++      </p>
++      <p v-if="emailNote.length" class="text-xs text-muted-foreground">
++        <template v-for="(part, i) in emailNote" :key="i">
++          <a v-if="part.href" :href="part.href" target="_blank" rel="noopener" class="underline">{{ part.text }}</a>
++          <span v-else>{{ part.text }}</span>
++        </template>
++      </p>
++    </div>
+     <!-- Message Input -->
+     <div
+-      class="p-2 border-t"
+-      :class="{ 'ring-2 ring-primary ring-inset': dragging }"
++      :class="[askEmail ? 'p-2' : 'p-2 border-t', { 'ring-2 ring-primary ring-inset': dragging }]"
+       @dragover.prevent="onDragOver"
+       @dragleave="dragging = false"
+       @drop.prevent="onDrop"
+@@ -67,7 +96,7 @@
+             :aria-label="$t('globals.messages.send')"
+             size="sm"
+             class="h-9 w-9 p-0 rounded-full disabled:opacity-50 disabled:cursor-not-allowed border-0"
+-            :disabled="!newMessage.trim() || isUploading || isSending"
++            :disabled="!newMessage.trim() || isUploading || isSending || (askEmail && !emailOk)"
+           >
+             <ArrowUp class="w-4 h-4" aria-hidden="true" />
+           </Button>
+@@ -95,6 +124,7 @@ import VoiceRecorder from './VoiceRecorder.vue'
+ import { useUploads } from '@widget/media/useUploads.js'
+ import { useI18n } from 'vue-i18n'
+ import api, { saveSession } from '@widget/api/index.js'
++import { inlineEmailField, noteParts, resolvePreChatForm, validEmail } from '@widget/utils/preChatForm.js'
+ 
+ import { useProactiveStore } from '@widget/store/proactive.js'
+ const proactive = useProactiveStore()
+@@ -128,7 +158,10 @@ const focusTextarea = () => {
+   nextTick(() => getTextareaEl()?.focus())
+ }
+ 
+-onMounted(focusTextarea)
++onMounted(() => {
++  if (askEmail.value && !emailOk.value) nextTick(() => document.getElementById(emailInputId)?.focus())
++  else focusTextarea()
++})
+ watch(
+   () => widgetStore.isOpen,
+   (open) => {
+@@ -143,8 +176,36 @@ const { startTyping, stopTyping } = useTypingIndicator((isTyping) => {
+   }
+ })
+ 
++// Visitor email before the first message (Orchestero patch). The desk stores it on the visitor as given (unverified:
++// a visitor is never merged into a signed-in account by this address; it becomes a verified contact only when they
++// answer a reply mail from it).
++const emailField = computed(() => inlineEmailField(config.value?.prechat_form, userStore.isVisitor) || {})
++// set when the desk refused a new conversation without it (a visitor from before the email was asked)
++const forceEmail = ref(false)
++// a returning visitor who already chatted gave it with their first conversation (the desk keeps it on the visitor)
++const askEmail = computed(
++  () =>
++    !!emailField.value.key &&
++    !chatStore.currentConversation?.uuid &&
++    (forceEmail.value || !(userStore.userSessionToken && (chatStore.conversations?.length || 0) > 0))
++)
++const emailInputId = 'kit-chat-email'
++const visitorEmail = computed({
++  get: () => chatStore.preChatDraft.fields?.email || '',
++  set: (value) => {
++    chatStore.preChatDraft.fields = { ...(chatStore.preChatDraft.fields || {}), email: value }
++  }
++})
++const emailTouched = ref(false)
++const emailOk = computed(() => validEmail(visitorEmail.value))
++const emailNote = computed(() =>
++  noteParts(resolvePreChatForm(config.value?.prechat_form || {}, userStore.isVisitor).title || '')
++)
++
+ const initChatConversation = async (messageText) => {
+-  const resp = await api.initChatConversation({ message: messageText, ...proactive.replyPayload() })
++  const payload = { message: messageText, ...proactive.replyPayload() }
++  if (askEmail.value) payload.form_data = { email: visitorEmail.value.trim() }
++  const resp = await api.initChatConversation(payload)
+   const {
+     conversation,
+     session_token,
+@@ -192,6 +253,10 @@ const sendMessageToConversation = async (messageText, tempMessageID) => {
+ const sendMessage = async () => {
+   // Empty or already sending?
+   if (!newMessage.value.trim() || isSending.value) return
++  if (askEmail.value && !emailOk.value) {
++    emailTouched.value = true
++    return
++  }
+ 
+   // Stop typing when sending message
+   stopTyping()
+@@ -227,6 +292,7 @@ const sendMessage = async () => {
+     }
+ 
+     newMessage.value = messageText
++    if (!chatStore.currentConversation?.uuid && emailField.value.key && !askEmail.value) forceEmail.value = true
+     emit('error', handleHTTPError(error).message)
+   } finally {
+     isSending.value = false
+@@ -293,6 +359,10 @@ const uploads = useUploads({
+ // Attach and voice show before the first message too (Orchestero patch): a file sent first starts the conversation
+ // with the typed text, else with the file names ("Voice message" for a recording), then uploads into it.
+ const startConversationFor = async (files) => {
++  if (askEmail.value && !emailOk.value) {
++    emailTouched.value = true
++    return null
++  }
+   const typed = newMessage.value.trim()
+   const names = files.map((f) =>
+     (f.type || '').startsWith('audio/') ? tr('media.voice.message', 'Voice message') : f.name || tr('media.file', 'File')
+diff --git a/frontend/apps/widget/src/utils/preChatForm.js b/frontend/apps/widget/src/utils/preChatForm.js
+index 9b00abd4..d01186f3 100644
+--- a/frontend/apps/widget/src/utils/preChatForm.js
++++ b/frontend/apps/widget/src/utils/preChatForm.js
+@@ -9,3 +9,35 @@ export const resolvePreChatForm = (config = {}, isVisitor = true) => {
+     fields: audience.fields ?? config.fields
+   }
+ }
++
++// Orchestero patch: a visitor form that asks only for the email address is shown inline above the composer (the
++// chat, its greeting and the attach/voice buttons stay visible) instead of a separate form screen. Returns that
++// email field, or null when the full form applies (several fields, an identified user, a started conversation).
++export const inlineEmailField = (config = {}, isVisitor = true) => {
++  const form = resolvePreChatForm(config || {}, isVisitor)
++  if (!form?.enabled || form.handoff_only) return null
++  const fields = (form.fields || []).filter((field) => field.enabled)
++  if (fields.length !== 1 || fields[0].key !== 'email') return null
++  return fields[0]
++}
++
++// Short note under the email field; `[text](https://...)` becomes a link (e.g. the product's privacy page).
++export const noteParts = (text = '') => {
++  const out = []
++  const re = /\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g
++  let last = 0
++  let m
++  while ((m = re.exec(text))) {
++    if (m.index > last) out.push({ text: text.slice(last, m.index) })
++    out.push({ text: m[1], href: m[2] })
++    last = m.index + m[0].length
++  }
++  if (last < text.length) out.push({ text: text.slice(last) })
++  return out
++}
++
++// Same rule as the server (stringutil.ValidEmail, 254 characters at most), checked before the first message.
++export const validEmail = (value = '') => {
++  const v = String(value).trim()
++  return v.length > 3 && v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)
++}
+diff --git a/frontend/apps/widget/src/utils/preChatForm.test.js b/frontend/apps/widget/src/utils/preChatForm.test.js
+index 82e65554..b50184b4 100644
+--- a/frontend/apps/widget/src/utils/preChatForm.test.js
++++ b/frontend/apps/widget/src/utils/preChatForm.test.js
+@@ -1,5 +1,5 @@
+ import { describe, expect, test } from 'vitest'
+-import { resolvePreChatForm } from './preChatForm.js'
++import { inlineEmailField, noteParts, resolvePreChatForm, validEmail } from './preChatForm.js'
+ 
+ const legacy = {
+   enabled: true,
+@@ -60,3 +60,39 @@ describe('resolvePreChatForm', () => {
+     expect(resolvePreChatForm(config, true).enabled).toBe(false)
+   })
+ })
++
++describe('inline email (Orchestero patch)', () => {
++  const email = { key: 'email', type: 'email', enabled: true, required: true, is_default: true }
++  const config = {
++    enabled: true,
++    visitors: { enabled: true, title: 'Note', fields: [email] },
++    users: { enabled: false, fields: [] }
++  }
++
++  test('visitors get the inline email field, signed-in users none', () => {
++    expect(inlineEmailField(config, true)).toEqual(email)
++    expect(inlineEmailField(config, false)).toBeNull()
++  })
++
++  test('a form with more fields stays the full form', () => {
++    const more = { ...config, visitors: { ...config.visitors, fields: [email, { key: 'name', enabled: true }] } }
++    expect(inlineEmailField(more, true)).toBeNull()
++    expect(inlineEmailField({ ...config, enabled: false }, true)).toBeNull()
++  })
++
++  test('note links only https URLs', () => {
++    expect(noteParts('We email you. [Privacy](https://example.com/privacy)')).toEqual([
++      { text: 'We email you. ' },
++      { text: 'Privacy', href: 'https://example.com/privacy' }
++    ])
++    expect(noteParts('[x](javascript:alert(1))')).toEqual([{ text: '[x](javascript:alert(1))' }])
++  })
++
++  test('email check', () => {
++    expect(validEmail('a@b.co')).toBe(true)
++    expect(validEmail(' a@b.co ')).toBe(true)
++    expect(validEmail('a@b')).toBe(false)
++    expect(validEmail('not an email')).toBe(false)
++    expect(validEmail('x'.repeat(250) + '@b.co')).toBe(false)
++  })
++})
+diff --git a/frontend/apps/widget/src/views/ChatView.vue b/frontend/apps/widget/src/views/ChatView.vue
+index 4b1c830b..054db0ae 100644
+--- a/frontend/apps/widget/src/views/ChatView.vue
++++ b/frontend/apps/widget/src/views/ChatView.vue
+@@ -58,7 +58,7 @@ import ChatMessages from '@widget/components/ChatMessages.vue'
+ import MessageInput from '@widget/components/MessageInput.vue'
+ import PreChatForm from '@widget/components/PreChatForm.vue'
+ import ProactiveMessage from '@widget/components/ProactiveMessage.vue'
+-import { resolvePreChatForm } from '@widget/utils/preChatForm.js'
++import { inlineEmailField, resolvePreChatForm } from '@widget/utils/preChatForm.js'
+ 
+ import { useProactiveStore } from '@widget/store/proactive.js'
+ const proactive = useProactiveStore()
+@@ -84,6 +84,11 @@ const showPreChatForm = computed(() => {
+     return false
+   }
+ 
++  // Email only (Orchestero patch): asked inline above the composer (MessageInput), not as a form screen
++  if (inlineEmailField(config.value?.prechat_form, userStore.isVisitor)) {
++    return false
++  }
++
+   if (preChatForm.handoff_only) {
+     return false
+   }
+diff --git a/frontend/apps/widget/src/websocket.js b/frontend/apps/widget/src/websocket.js
+index 2fa8f9bd..612f05fc 100644
+--- a/frontend/apps/widget/src/websocket.js
++++ b/frontend/apps/widget/src/websocket.js
+@@ -166,6 +166,8 @@ export class WidgetWebSocketClient {
+ 
+   reconnect () {
+     if (this.isReconnecting) return
++    // Hidden tab (Orchestero patch): stay disconnected until the visitor comes back (visibilitychange reconnects).
++    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+       const widgetStore = useWidgetStore()
+       widgetStore.setConnectionFailed(true)
+@@ -239,6 +241,12 @@ export class WidgetWebSocketClient {
+     this.clearPing()
+     // Backend read deadline is 20s; ping every 10s so a single missed ping doesn't trip it.
+     this.pingInterval = setInterval(() => {
++      // Presence (Orchestero patch): no pings while the tab is hidden, so the desk sees the visitor leave (the server
++      // closes a silent socket after 20 s and the visitor's last activity stops). Back on the tab: reconnect + sync.
++      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
++        this.lastPong = Date.now()
++        return
++      }
+       if (this.socket?.readyState === WebSocket.OPEN) {
+         try {
+           this.socket.send(JSON.stringify({
+-- 
+2.43.0
+
