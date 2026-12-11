@@ -68,8 +68,19 @@ watch(
   { immediate: true }
 )
 
+// Escape closes the chat like the close button (keyboard focus is inside this frame while typing, so the host
+// page never sees the key). An open menu, dialog or select takes Escape first: checked in the capture phase,
+// before the menu's own handler removes it.
+const OPEN_LAYER = '[data-dismissable-layer], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'
+const onEscape = (event) => {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (document.querySelector(OPEN_LAYER)) return
+  widgetStore.closeWidget()
+}
+
 onMounted(() => {
   setupParentMessageListeners()
+  window.addEventListener('keydown', onEscape, true)
   window.parent.postMessage({ type: 'VUE_APP_READY' }, '*')
 })
 
