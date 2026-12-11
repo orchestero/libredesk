@@ -18,7 +18,7 @@ import hashlib, io, json, os, struct, subprocess, sys, tarfile, tempfile, urllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = '2.10.0'
-FORK_REV = 'orch.10'
+FORK_REV = 'orch.11'
 VERSION = f'{UPSTREAM}-{FORK_REV}'
 IMAGE = f'orchestero/libredesk:{VERSION}'
 BASE_IMAGE = 'libredesk/libredesk:v2.10.0@sha256:84a1640e169a0aa67c985b3530a8c7790171480ad6ddc6b8d53efb4467b478d2'
@@ -77,6 +77,43 @@ PATCHES = [
     ('/frontend/dist/main/assets/UserLoginView-UTPnZAoY.js', 'z(async()=>{U(),F()});',
      'z(async()=>{const x=f.currentRoute.value.query.error;U(),F();const s=w.public_config||{};'
      '!x&&s["auth.local_login_enabled"]===!1&&V.value.length===1&&P(V.value[0])});', 1),
+    # agent UI (owner 2026-12-11): a conversation deleted while open (404) leaves the list and the view with one
+    # toast; contact name falls back to email, then "Visitor #<id>" (never "undefined undefined"); email/phone rows
+    # only with a value; the list preview is the last customer/agent message, never an internal note; test chats
+    # (pre-chat email @example.com, every automated check uses one) stay out of people's lists
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "catch(i){f.errorMessage=N(i).message,I.emit(E.SHOW_TOAST,{variant:\"destructive\",description:f.errorMessage})}finally{s.release()}}async function It(",
+     "catch(i){f.errorMessage=N(i).message;if(((i&&i.response)||{}).status===404){Z.delete(e);o.data&&(o.data=o.data.filter(x=>x.uuid!==e));Ee(e)&&Me.replace(Me.currentRoute.value.path.replace(/\\/conversation\\/[^/]+\\/?$/,\"\"));const n=Date.now();if(n-(window.__lcGone||0)<5e3)return;window.__lcGone=n}I.emit(E.SHOW_TOAST,{variant:\"destructive\",description:f.errorMessage})}finally{s.release()}}async function It(", 1),
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "catch(T){I.emit(E.SHOW_TOAST,{variant:\"destructive\",description:N(T).message})}",
+     "catch(T){((T&&T.response)||{}).status===404||I.emit(E.SHOW_TOAST,{variant:\"destructive\",description:N(T).message})}", 2),
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "((t=f.data)==null?void 0:t.contact.first_name)+\" \"+((s=f.data)==null?void 0:s.contact.last_name):\"\"",
+     "(f.data.contact?([f.data.contact.first_name,f.data.contact.last_name].filter(x=>x&&x!==\"undefined\").join(\" \")||f.data.contact.email||\"Visitor #\"+f.data.contact.id):\"\"):\"\"", 1),
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "return t?`${t.contact.first_name} ${t.contact.last_name}`:\"\"",
+     "return t?(t.contact?([t.contact.first_name,t.contact.last_name].filter(x=>x&&x!==\"undefined\").join(\" \")||t.contact.email||\"Visitor #\"+t.contact.id):\"\"):\"\"", 1),
+    ('/frontend/dist/main/assets/ConversationDetailView-Bfa2_x4Q.js',
+     "i(((re=(H=o.value)==null?void 0:H.contact)==null?void 0:re.first_name)+\" \"+((E=(C=o.value)==null?void 0:C.contact)==null?void 0:E.last_name))",
+     "i(((o.value||{}).contact?([(o.value||{}).contact.first_name,(o.value||{}).contact.last_name].filter(x=>x&&x!==\"undefined\").join(\" \")||(o.value||{}).contact.email||\"Visitor #\"+(o.value||{}).contact.id):\"\"))", 1),
+    ('/frontend/dist/main/assets/ConversationDetailView-Bfa2_x4Q.js',
+     "i(((V=(Y=o.value)==null?void 0:Y.contact)==null?void 0:V.first_name)+\" \"+((_=(K=o.value)==null?void 0:K.contact)==null?void 0:_.last_name))",
+     "i(((o.value||{}).contact?([(o.value||{}).contact.first_name,(o.value||{}).contact.last_name].filter(x=>x&&x!==\"undefined\").join(\" \")||(o.value||{}).contact.email||\"Visitor #\"+(o.value||{}).contact.id):\"\"))", 1),
+    ('/frontend/dist/main/assets/ConversationDetailView-Bfa2_x4Q.js',
+     "u(\"div\",Pu,[a(e(ka),",
+     "((o.value||{}).contact||{}).email?(s(),p(\"div\",{key:\"lcmail\",class:\"flex gap-2 items-center\"},[a(e(ka),", 1),
+    ('/frontend/dist/main/assets/ConversationDetailView-Bfa2_x4Q.js',
+     "i(e(f)(\"conversation.sidebar.notAvailable\")),1))]),u(\"div\",Bu,[a(e(Wn),{size:\"16\",class:\"text-muted-foreground flex-shrink-0\"}),u(\"span\",Fu,i(b.value),1)]),",
+     "i(e(f)(\"conversation.sidebar.notAvailable\")),1))])):w(\"\",!0),((o.value||{}).contact||{}).phone_number?(s(),p(\"div\",{key:\"lcphone\",class:\"flex gap-2 items-center\"},[a(e(Wn),{size:\"16\",class:\"text-muted-foreground flex-shrink-0\"}),u(\"span\",Fu,i(b.value),1)])):w(\"\",!0),", 1),
+    ('/frontend/dist/main/assets/InboxLayout-CnRJ_tD9.js',
+     "const o=u.conversation.last_message||\"\";",
+     "const o=u.conversation.last_interaction||u.conversation.last_message||\"\";", 1),
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "s&&(s.last_message=t.text_content||t.content||qe(t.attachments),s.last_message_at=t.created_at,s.last_message_sender=t.sender_type)}",
+     "s&&(s.last_message=t.text_content||t.content||qe(t.attachments),s.last_message_at=t.created_at,s.last_message_sender=t.sender_type,!t.private&&t.type!==\"activity\"&&(s.last_interaction=s.last_message))}", 1),
+    ('/frontend/dist/main/assets/websocket-k0-a0FZb.js',
+     "e=e.filter(Re),[...e].sort(",
+     "e=e.filter(Re).filter(t=>!/@example\\.(com|org|net)$/i.test((t.contact||{}).email||\"\")),[...e].sort(", 1),
     # public web pages (CSAT, help center) + mails
     ('/static/public/web-templates/index.html', 'Powered by <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', '', 1),
     ('/static/public/web-templates/help/classic/layout.html', ' <a target="_blank" rel="noreferrer" href="https://libredesk.io/">libredesk</a>', ' <a target="_blank" rel="noreferrer" href="https://orchestero.com/">Orchestero</a>', 1),
