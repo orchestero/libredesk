@@ -166,6 +166,8 @@ export class WidgetWebSocketClient {
 
   reconnect () {
     if (this.isReconnecting) return
+    // Hidden tab (Orchestero patch): stay disconnected until the visitor comes back (visibilitychange reconnects).
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       const widgetStore = useWidgetStore()
       widgetStore.setConnectionFailed(true)
@@ -239,6 +241,12 @@ export class WidgetWebSocketClient {
     this.clearPing()
     // Backend read deadline is 20s; ping every 10s so a single missed ping doesn't trip it.
     this.pingInterval = setInterval(() => {
+      // Presence (Orchestero patch): no pings while the tab is hidden, so the desk sees the visitor leave (the server
+      // closes a silent socket after 20 s and the visitor's last activity stops). Back on the tab: reconnect + sync.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        this.lastPong = Date.now()
+        return
+      }
       if (this.socket?.readyState === WebSocket.OPEN) {
         try {
           this.socket.send(JSON.stringify({

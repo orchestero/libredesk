@@ -13,10 +13,39 @@
     <p v-if="refused.length" class="px-3 pt-2 text-xs text-destructive" role="alert" data-testid="upload-refused">
       {{ refused.join(' ') }}
     </p>
+    <!-- Email before the first message (Orchestero patch): visitors without an identity give it once, so a reply
+         reaches them by email when they have left the site -->
+    <div v-if="askEmail" class="px-3 pt-2 border-t space-y-1" data-testid="prechat-email">
+      <label :for="emailInputId" class="text-xs font-medium text-foreground">
+        {{ emailField.label || $t('globals.terms.email') }}
+      </label>
+      <input
+        :id="emailInputId"
+        v-model="visitorEmail"
+        type="email"
+        inputmode="email"
+        autocomplete="email"
+        maxlength="254"
+        :placeholder="emailField.placeholder || ''"
+        :aria-invalid="emailTouched && !emailOk"
+        :disabled="isSending"
+        class="w-full h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+        @blur="emailTouched = true"
+        @keydown.enter.prevent="focusTextarea"
+      />
+      <p v-if="emailTouched && visitorEmail && !emailOk" class="text-xs text-destructive" role="alert">
+        {{ $t('validation.invalidEmail') }}
+      </p>
+      <p v-if="emailNote.length" class="text-xs text-muted-foreground">
+        <template v-for="(part, i) in emailNote" :key="i">
+          <a v-if="part.href" :href="part.href" target="_blank" rel="noopener" class="underline">{{ part.text }}</a>
+          <span v-else>{{ part.text }}</span>
+        </template>
+      </p>
+    </div>
     <!-- Message Input -->
     <div
-      class="p-2 border-t"
-      :class="{ 'ring-2 ring-primary ring-inset': dragging }"
+      :class="[askEmail ? 'p-2' : 'p-2 border-t', { 'ring-2 ring-primary ring-inset': dragging }]"
       @dragover.prevent="onDragOver"
       @dragleave="dragging = false"
       @drop.prevent="onDrop"
@@ -67,7 +96,7 @@
             :aria-label="$t('globals.messages.send')"
             size="sm"
             class="h-9 w-9 p-0 rounded-full disabled:opacity-50 disabled:cursor-not-allowed border-0"
-            :disabled="!newMessage.trim() || isUploading || isSending"
+            :disabled="!newMessage.trim() || isUploading || isSending || (askEmail && !emailOk)"
           >
             <ArrowUp class="w-4 h-4" aria-hidden="true" />
           </Button>
@@ -95,6 +124,7 @@ import VoiceRecorder from './VoiceRecorder.vue'
 import { useUploads } from '@widget/media/useUploads.js'
 import { useI18n } from 'vue-i18n'
 import api, { saveSession } from '@widget/api/index.js'
+import { inlineEmailField, noteParts, resolvePreChatForm, validEmail } from '@widget/utils/preChatForm.js'
 
 import { useProactiveStore } from '@widget/store/proactive.js'
 const proactive = useProactiveStore()
@@ -128,7 +158,10 @@ const focusTextarea = () => {
   nextTick(() => getTextareaEl()?.focus())
 }
 
-onMounted(focusTextarea)
+onMounted(() => {
+  if (askEmail.value && !emailOk.value) nextTick(() => document.getElementById(emailInputId)?.focus())
+  else focusTextarea()
+})
 watch(
   () => widgetStore.isOpen,
   (open) => {
@@ -143,8 +176,36 @@ const { startTyping, stopTyping } = useTypingIndicator((isTyping) => {
   }
 })
 
+// Visitor email before the first message (Orchestero patch). The desk stores it on the visitor as given (unverified:
+// a visitor is never merged into a signed-in account by this address; it becomes a verified contact only when they
+// answer a reply mail from it).
+const emailField = computed(() => inlineEmailField(config.value?.prechat_form, userStore.isVisitor) || {})
+// set when the desk refused a new conversation without it (a visitor from before the email was asked)
+const forceEmail = ref(false)
+// a returning visitor who already chatted gave it with their first conversation (the desk keeps it on the visitor)
+const askEmail = computed(
+  () =>
+    !!emailField.value.key &&
+    !chatStore.currentConversation?.uuid &&
+    (forceEmail.value || !(userStore.userSessionToken && (chatStore.conversations?.length || 0) > 0))
+)
+const emailInputId = 'kit-chat-email'
+const visitorEmail = computed({
+  get: () => chatStore.preChatDraft.fields?.email || '',
+  set: (value) => {
+    chatStore.preChatDraft.fields = { ...(chatStore.preChatDraft.fields || {}), email: value }
+  }
+})
+const emailTouched = ref(false)
+const emailOk = computed(() => validEmail(visitorEmail.value))
+const emailNote = computed(() =>
+  noteParts(resolvePreChatForm(config.value?.prechat_form || {}, userStore.isVisitor).title || '')
+)
+
 const initChatConversation = async (messageText) => {
-  const resp = await api.initChatConversation({ message: messageText, ...proactive.replyPayload() })
+  const payload = { message: messageText, ...proactive.replyPayload() }
+  if (askEmail.value) payload.form_data = { email: visitorEmail.value.trim() }
+  const resp = await api.initChatConversation(payload)
   const {
     conversation,
     session_token,
@@ -192,6 +253,10 @@ const sendMessageToConversation = async (messageText, tempMessageID) => {
 const sendMessage = async () => {
   // Empty or already sending?
   if (!newMessage.value.trim() || isSending.value) return
+  if (askEmail.value && !emailOk.value) {
+    emailTouched.value = true
+    return
+  }
 
   // Stop typing when sending message
   stopTyping()
@@ -227,6 +292,7 @@ const sendMessage = async () => {
     }
 
     newMessage.value = messageText
+    if (!chatStore.currentConversation?.uuid && emailField.value.key && !askEmail.value) forceEmail.value = true
     emit('error', handleHTTPError(error).message)
   } finally {
     isSending.value = false
@@ -293,6 +359,10 @@ const uploads = useUploads({
 // Attach and voice show before the first message too (Orchestero patch): a file sent first starts the conversation
 // with the typed text, else with the file names ("Voice message" for a recording), then uploads into it.
 const startConversationFor = async (files) => {
+  if (askEmail.value && !emailOk.value) {
+    emailTouched.value = true
+    return null
+  }
   const typed = newMessage.value.trim()
   const names = files.map((f) =>
     (f.type || '').startsWith('audio/') ? tr('media.voice.message', 'Voice message') : f.name || tr('media.file', 'File')

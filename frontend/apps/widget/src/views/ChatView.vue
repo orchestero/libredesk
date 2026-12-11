@@ -58,7 +58,7 @@ import ChatMessages from '@widget/components/ChatMessages.vue'
 import MessageInput from '@widget/components/MessageInput.vue'
 import PreChatForm from '@widget/components/PreChatForm.vue'
 import ProactiveMessage from '@widget/components/ProactiveMessage.vue'
-import { resolvePreChatForm } from '@widget/utils/preChatForm.js'
+import { inlineEmailField, resolvePreChatForm } from '@widget/utils/preChatForm.js'
 
 import { useProactiveStore } from '@widget/store/proactive.js'
 const proactive = useProactiveStore()
@@ -81,6 +81,11 @@ const showPreChatForm = computed(() => {
 
   // Must be enabled and not submitted
   if (!preChatForm.enabled || preChatFormSubmitted.value) {
+    return false
+  }
+
+  // Email only (Orchestero patch): asked inline above the composer (MessageInput), not as a form screen
+  if (inlineEmailField(config.value?.prechat_form, userStore.isVisitor)) {
     return false
   }
 
